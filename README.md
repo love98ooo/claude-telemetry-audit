@@ -232,7 +232,7 @@ Sift 那套 root / 篡改取证有四路探测，结果字段在任何正式版�
 越狱探测那 44 条路径在二进制里是 **rot13 混淆**的（`/cevingr/ine/fgnfu` → `/private/var/stash`），所以直接 grep `/private/var/stash` 搜不到，要先把候选串转一遍。
 
 > [!NOTE]
-> **SIM / 运营商这一项要打折看。** Sift 的字段表里确实有 `mobile_carrier_name`、`mobile_iso_country_code`、`mobile_country_code`、`mobile_network_code` 四个 key，Datadog 那边也有一套 `carrierName` / `carrierISOCountryCode`。但 Apple 从 iOS 16 起把整个 `CTCarrier` 废弃了，明写「Deprecated with no replacement」，而本包最低要求 iOS 18。所以**字段在 schema 里，值大概率是空的**。仍然有效的是**网络制式**——`serviceCurrentRadioAccessTechnology` 没有被废弃，LTE / NR / WCDMA 这类信息照旧可采。详见 `telemetry/ios.md` §3.3.1–§3.3.2。
+> **SIM / 运营商这一项要打折看。** Sift 的字段表里确实有 `mobile_carrier_name`、`mobile_iso_country_code`、`mobile_country_code`、`mobile_network_code` 四个 key，Datadog 那边也有一套 `carrierName` / `carrierISOCountryCode`。但运营商身份的**唯一**来源是 `CTCarrier` 与 `serviceSubscriberCellularProviders`，Apple 从 iOS 16 起把它们全部标为「Deprecated with no replacement」，而本包最低要求 iOS 18。所以准确的说法是：**字段会进 payload，取值只能来自一个已废弃且无替代品的 API。**仍然确定有效的是**网络制式**——`serviceCurrentRadioAccessTechnology` 没有被废弃，且二进制链入了全部 13 条 `CTRadioAccessTechnology*` 常量，LTE / NR / WCDMA 这类信息照旧可采。详见 `telemetry/ios.md` §3.3.1–§3.3.2。
 
 ### 3.6 iOS 的设备锚点：换账号也甩不掉
 
