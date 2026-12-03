@@ -4,7 +4,7 @@
 
 - 分析工作区（非可构建软件项目）：对 **Claude Desktop 2.9939.2**（macOS/Electron，`app.asar` 解包）、**Claude Code CLI 2.1.283**（bun 单文件二进制，切分出明文模块）、**Claude Android 1.260930.20**（`com.anthropic.claude`，Play base APK + R8 混淆后的 jadx 产物）与 **Claude iOS 1.261123.51**（`com.anthropic.claude`，App Store `.ipa`，未加密 Mach-O arm64）做遥测/隐私/指纹审计。源码提取是一次性过程，**提取产物不入库**，复现规则见 `Reproduction Path` 一节。
 - **平台范围**：`desktop/`（含 `native-unpacked/` 的 Mach-O）**只覆盖 macOS 构建**；Electron 单包内含各平台 JS 分支（`process.platform === "win32"` 等），所以代码里能看到 Windows 分支，但**各平台的实际路径、安装形态与卸载行为不在这棵树里，本仓库无法证实**。**Android 端单独立篇**（`telemetry/android.md`），素材为 Play 分发 base APK 的 jadx 产物，与 desktop/cli **不共享代码**；`android/` 素材树同样只存在于本地工作树（gitignore）。**iOS 端亦单独立篇**（`telemetry/ios.md`），素材为 App Store `.ipa` 的未加密主二进制，与 desktop/cli/android **都不共享代码**；`ios/` 素材树同样只存在于本地工作树（gitignore）。
-- 产出：`README.md`（对外成稿；§8 的索引表已失效，待重写）、`telemetry/` 下五篇主题文档（`cli.md`、`desktop.md`、`linked.md`、`android.md`、`ios.md`）、两份数据附录（`desktop-event-catalog.md`、`ios-event-catalog.md`）。
+- 产出：`README.md`（对外成稿，四端）、`telemetry/` 下五篇主题文档（`cli.md`、`desktop.md`、`linked.md`、`android.md`、`ios.md`）、两份数据附录（`desktop-event-catalog.md`、`ios-event-catalog.md`）。
 - 仓库**只保留结论、复现规则与分析工具，不保留任何逆向产物**：解包树、切分出的模块、反编译源、原生转储一律不入库（规则见 `Reproduction Path`）。原始安装件同样不在仓库内，需自行从公开分发渠道获取。
 - 报告结论可由「公开分发制品 + `Reproduction Path` 的规则」重建并逐条核对。
 
@@ -209,14 +209,14 @@ codesign -d --entitlements - --xml ios/app-tree/Payload/Claude.app/Claude | plut
 - 单文件 >10,000 行或 >1MB 的目标（`DZ` 289,971 行、`cli/modules/mod-0365.js` ~4MB、`telemetry/native/*.strings.txt` 最大 ~6MB）一律先 grep 后小范围 read；`.js` 单行文件的深行号（例如 `DZ` 13 万行之后）用 `read <file>:<start>-<end>` 定点读取。
 - 文档命名：主题文档按「平台或主题」命名（`cli.md`、`desktop.md`、`linked.md`），纯数据附录加 `-catalog` 后缀（`desktop-event-catalog.md`、`ios-event-catalog.md`），Android 与 iOS 各自单独立篇（`android.md`、`ios.md`，均与 desktop/cli 不共享代码）。**文档不编号、不按轮次推进。**
 - 每篇主题文档自含结论速览表（开头，每条带等级、锚点与一条可复跑 grep）与证据正文，**不另设索引或汇总篇**——权威源即每篇自身。
-- 文档间引用一律用仓库相对路径 `telemetry/<file>.md`。`README.md` §8 的索引表已失效，待重写。
+- 文档间引用一律用仓库相对路径 `telemetry/<file>.md`。`README.md` §7 是面向读者的文档索引，新增或改动文档时同步更新该表。
 - `desktop/`、`cli/` 两棵素材树自解包以来未修改；darwin 二进制（`.node`/`.dylib`/Go 二进制）在非 macOS 主机上不可执行，相关结论均来自静态读取。`android/` 是第三棵（Android）素材树、`ios/` 是第四棵（iOS）素材树，同样 gitignore、不入库。iOS 的 arm64 主二进制本机可执行，但本仓库**不运行**它——所有 iOS 结论均为静态读取。
 
 ## Important Files
 
 | 文件 | 内容 | 定位用途 |
 |---|---|---|
-| `README.md` | 对外成稿：速查结论、Desktop/CLI 通道、跨端关联场景、加固建议、§8 索引表（**已失效**，待重写） | 结论层入口 |
+| `README.md` | 对外成稿：四端速查结论、各平台通道、桌面端↔CLI 关联场景、加固建议、§7 文档索引 | 结论层入口 |
 | `telemetry/cli.md` | Claude Code CLI 2.1.283：通道 A–I、标识符、上行字段、BYOK/第三方暴露面、开关矩阵、负面清单 | CLI 主题唯一入口 |
 | `telemetry/desktop.md` | Claude Desktop 2.9939.2：四条通道、身份与 DeviceRegistry、Desktop↔CLI 耦合、指纹面、原生模块、开关 | Desktop 主题唯一入口 |
 | `telemetry/linked.md` | 跨端关联：三种场景的判定、唯一机械 join（出口 IP + 时间窗）、已证伪机制清单、切断措施 | 跨端判定唯一入口 |
