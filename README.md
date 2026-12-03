@@ -221,7 +221,7 @@ Sift 那套 root / 篡改取证有四路探测，结果字段在任何正式版�
 
 | 通道 | 发往 | 带了什么 |
 |---|---|---|
-| **Sift 设备指纹** | `api3.siftscience.com` | 18 类设备属性（机型、运营商、电量、网络地址）、**44 条越狱探测**、首次安装的 IDFV |
+| **Sift 设备指纹** | `api3.siftscience.com` | 18 类设备属性（机型、电量、网络地址）、**44 条越狱探测**、首次安装的 IDFV。另有 4 个 SIM/运营商字段在 schema 里，但见下 |
 | Datadog RUM | `browser-intake-us5-datadoghq.com` | 会话重放（遮罩等级 `mask-user-input`）、视图与卡顿、`usr.anonymous_id` |
 | Sentry 崩溃上报 | `o1158394.ingest.us.sentry.io` | 与桌面端、Android **同一个 DSN**；附带的 `SentryNetworkTracker` 会给每个请求挂 URL 面包屑 |
 | 一方事件 | `claude.ai/api/event_logging/v2/batch` | 900 个事件名（59 族），本地落盘队列 + 轮转 + 重试 |
@@ -230,6 +230,9 @@ Sift 那套 root / 篡改取证有四路探测，结果字段在任何正式版�
 与 Android 有两点值得对上：**两端 Sift 的 account id 完全一致**，所以 iOS 与 Android 的事件在 Sift 侧天然落在同一个账号下；Sentry 是同一个 project。
 
 越狱探测那 44 条路径在二进制里是 **rot13 混淆**的（`/cevingr/ine/fgnfu` → `/private/var/stash`），所以直接 grep `/private/var/stash` 搜不到，要先把候选串转一遍。
+
+> [!NOTE]
+> **SIM / 运营商这一项要打折看。** Sift 的字段表里确实有 `mobile_carrier_name`、`mobile_iso_country_code`、`mobile_country_code`、`mobile_network_code` 四个 key，Datadog 那边也有一套 `carrierName` / `carrierISOCountryCode`。但 Apple 从 iOS 16 起把整个 `CTCarrier` 废弃了，明写「Deprecated with no replacement」，而本包最低要求 iOS 18。所以**字段在 schema 里，值大概率是空的**。仍然有效的是**网络制式**——`serviceCurrentRadioAccessTechnology` 没有被废弃，LTE / NR / WCDMA 这类信息照旧可采。详见 `telemetry/ios.md` §3.3.1–§3.3.2。
 
 ### 3.6 iOS 的设备锚点：换账号也甩不掉
 

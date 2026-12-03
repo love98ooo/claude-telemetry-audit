@@ -226,10 +226,10 @@ Sift iOS SDK 的 `ios_device_properties` 收集器不会发本表以外的属性
 | 2 | `app_version_short` | `1.261123.51` | 随版本 |
 | 3 | `device_ifv` | **`identifierForVendor`** | 卸载重装才变 |
 | 4 | `initial_device_ifv` | **首次安装时的 IDFV**，存 Keychain | 换设备才变 |
-| 5 | `mobile_carrier_name` | 运营商名 | 换卡变 |
-| 6 | `mobile_iso_country_code` | 运营商国家码（MCC 映射） | 换卡变 |
-| 7 | `mobile_country_code` | MCC | 换卡变 |
-| 8 | `mobile_network_code` | MNC | 换卡变 |
+| 5 | `mobile_carrier_name` | 运营商名 | 换卡变，**但见 §3.3.1** |
+| 6 | `mobile_iso_country_code` | 运营商国家码（MCC 映射） | 换卡变，**但见 §3.3.1** |
+| 7 | `mobile_country_code` | MCC | 换卡变，**但见 §3.3.1** |
+| 8 | `mobile_network_code` | MNC | 换卡变，**但见 §3.3.1** |
 | 9 | `device_hardware_machine` | 机型标识（`iPhone17,1` 之类） | 恒定 |
 | 10 | `device_name` | 用户起的设备名（"张三的 iPhone"） | 用户可改 |
 | 11 | `device_system_name` | `iPhone OS` | 恒定 |
@@ -248,6 +248,57 @@ Sift iOS SDK 的 `ios_device_properties` 收集器不会发本表以外的属性
 > 屏幕尺寸、locale、时区这三类属性在本包里**没有以 key 出现**（`grep -n
 > 'device_screen\|screen_density\|device_locale' s.txt` 返回空）。它们是 Sift SDK
 > 其它版本的属性；v2.2.3 的 `ios_device_properties` 不采。不做推测性补全。
+
+#### 3.3.1 第 5–8 项（SIM / 运营商）大概率取不到值
+
+这四项要单独说明，否则会读成「运营商名和 SIM 国家码一直在上报」。
+
+**`CTCarrier` 自 iOS 16.0 起被废弃，且 Apple 明写「Deprecated with no replacement」。**
+Apple 文档 JSON 里 `CTCarrier` 的 `deprecationSummary` 原话就是这一句，它的 5 个属性
+（`carrierName`、`mobileCountryCode`、`mobileNetworkCode`、`isoCountryCode`、`allowsVOIP`）
+以及 `CTTelephonyNetworkInfo.serviceSubscriberCellularProviders` 全部标了 deprecated。
+可对照 <https://developer.apple.com/documentation/coretelephony/ctcarrier>。
+
+**本包最低要求 iOS 18**（`MinimumOSVersion 18.0`），远超这个废弃点。
+
+所以要分清两件事：
+
+| 命题 | 结论 | 依据 |
+|---|---|---|
+| 这四个 key 在 Sift 的 payload schema 里 | **在**，`[Observed]` | `s.txt` 150000–150003，紧邻 `initial_device_ifv` |
+| 它们在 iOS 18 上能取到非空值 | **大概率不能**，`[Inference]` | `CTCarrier` 已废弃 |
+
+**「废弃」不等于「移除」。** 类还在，getter 还能调，返回 `nil` 还是真值只有实机能定。
+准确的说法是：**字段在 schema 里，值很可能是 `null`**——这两件事不能互相替代。
+
+#### 3.3.2 仍在生效的相邻面：网络制式，以及另外两条 carrier 通道
+
+`CTTelephonyNetworkInfo` 本身**没有被废弃**（iOS 4.0 引入，至今 current），
+其中 `serviceCurrentRadioAccessTechnology` 与 `dataServiceCurrentRadioAccessTechnology`
+常量集**都不带 deprecated 标记**。所以即使运营商身份拿不到，**网络制式（LTE / NR / WCDMA
+/ CDMAEVDORev*）仍然可采**——这仍是与运营商和地区强相关的信息。
+
+这一点在二进制里有独立证据，而且落在**另一条通道**（Datadog，不是 Sift）：
+
+```
+CarrierInfo                 ← 在 Datadog context 类型簇里，与 DatadogContext / DeviceInfo / LocaleInfo 相邻
+carrierName / carrierISOCountryCode / carrierAllowsVOIP / radioAccessTechnology   ← Codable key
+carrier_name                ← 线格式 snake_case key，与 effective_type / interfaces / bluetooth / parent_span_id 同岛
+CDMAEVDORev0 / CDMAEVDORevA / CDMAEVDORevB    ← CTRadioAccessTechnology 常量的字面值
+```
+
+行号：`grep -n 'CarrierInfo' s.txt` → 20270；`grep -n 'carrierISOCountryCode' s.txt`
+→ 146463、258998；`grep -n '^carrier_name$' s.txt` → 146234；`grep -n 'CDMAEVDORev0' s.txt`
+→ 259001 一带。
+
+也就是说：**carrier 相关字段有两条独立通道**（Sift 的 `mobile_*` 四件套 + Datadog 的
+`carrier_*`），且 Datadog 那条包含一个**没被废弃**的 `radioAccessTechnology`。
+
+还有第三条，但不是 Anthropic 的代码：`@"CTCarrier"` 与 `@"CTTelephonyNetworkInfo"` 这两个
+**类名字符串字面量**出现在 `s.txt` 283169–283170，上下文夹在 Google Maps SDK 的符号里
+（同岛的 `GMSx_GMMCICarrierInfo_MccMnc`、`gmscore::dash::CookieStore`）——即随包引入的
+Google Places / Maps SDK 自己也在读 carrier，走的是 `NSClassFromString` 反射。
+它与 Anthropic 的上报无关，但属于「本包里存在 carrier 读取代码」的一部分事实。
 
 **指纹强度**：`initial_device_ifv` 是关键——它把 IDFV 的「卸载重装即重置」这个唯一弱点
 补掉了。存在 Keychain（`com.sift.initial_device_ifv`），卸载 App 不清 Keychain，
@@ -514,6 +565,42 @@ context.rum_shadowed
 session.has_replay
 usr.anonymous_id
 ```
+
+#### 5.1.1 `DatadogContext` 里的设备上下文（含第二条 carrier 通道）
+
+RUM 的 `DatadogContext` 有一组 provider 类型，逐字出现在同一岛内
+（`grep -n 'DatadogContext' s.txt` → 20272）：
+
+```
+AppState / AppStateHistory / ApplicationNotifications
+BatteryStatus        ← 电池
+BundleType
+CarrierInfo          ← 运营商
+RadioAccessTechnology ← 网络制式
+DeviceInfo / DeviceType
+LocaleInfo           ← 地区与语言
+LaunchInfo / LaunchReason / LaunchPhase
+NetworkConnectionInfo / Reachability / Interface / LinkQuality
+```
+
+其 Codable 键与线格式键：
+
+| 层 | 键 | 行号 |
+|---|---|---|
+| Codable | `carrierName`、`carrierISOCountryCode`、`carrierAllowsVOIP`、`radioAccessTechnology` | 258997–259000 |
+| Codable | `carrierISOCountryCode`、`carrierAllowsVOIP`、`radioAccessTechnology`（另一岛） | 146463–146465 |
+| 线格式（snake_case） | `carrier_name` | 146234 |
+| 线格式 | `technology`、`interfaces`、`bluetooth`、`ethernet` | 146233–146237 |
+
+`CDMAEVDORev0` / `CDMAEVDORevA` / `CDMAEVDORevB`（`s.txt` 259001–259003）是
+`CTRadioAccessTechnology` 那一组常量的**字面值**——说明 Datadog 把制式字符串映射成枚举，
+是实际在用的字段，不是声明残留。
+
+**与 Sift 那四个 `mobile_*` 字段的关系**：两者是**独立的两条通道**。Sift 走 `api3.siftscience.com`，
+Datadog 走 `browser-intake-us5.datadoghq.com`。运营商身份（`carrierName` / MCC / MNC）
+两边都会因为 `CTCarrier` 废弃而失效（见 §3.3.1），但**网络制式
+（`radioAccessTechnology` / `technology`）在两边都仍然有效**——对应的
+`serviceCurrentRadioAccessTechnology` 没有被废弃。
 
 ### 5.2 应用侧自建查询
 
