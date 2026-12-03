@@ -19,3 +19,7 @@ telemetry/native/
 claude.apk*
 *.xapk*
 android/
+
+# iOS 素材（IPA 原始件与解包树不入库；结论见 telemetry/ios.md）
+com.anthropic.claude*.ipa
+ios/
