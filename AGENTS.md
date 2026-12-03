@@ -114,10 +114,13 @@ R8 合成的协程状态机等方法 jadx 反编译不出来，要看字节码�
    `anthropic.ccr.client_event.v1` 的 8 字节指针与 4 字节自相对指针命中数**全部为 0**
    （`python3 telemetry/tools/ipa.py ptrs <macho> sift-default` → `refs=0`）。
    所以「某字符串属于某请求」只能靠结构证据推断，动态侧才能证死。
-3. **`nm` 的符号表是空的**（11,550 行全是 `U`）。Swift 类型名靠 `strings` 里
-   `_TtC<len><Module><Class>` 前缀串恢复（本包 2,179 个）。
-   `ipa.py imports` 走 `LC_DYLD_CHAINED_FIXUPS` 复原被引用的 external 符号，
-   但 Sift/Datadog/Sentry 都是 Swift 静态链接进来的，那个表里没有它们。
+3. **`nm` 没有已定义符号，但它的未定义表是最有用的一张表。** 11,550 行全是 `U`，
+   拿不到类/方法地址；Swift 类型名靠 `strings` 里 `_TtC<len><Module><Class>` 前缀串恢复
+   （本包 2,179 个）。`ipa.py imports` 走 `LC_DYLD_CHAINED_FIXUPS` 复原被引用的符号，
+   但 Sift/Datadog/Sentry 是 Swift 静态链接进来的，那个表里没有它们。
+   **反过来要记住：这 11,550 条 `U` 是「本二进制到底链了哪些 Apple API」的唯一权威记录。**
+   框架的 CFString 常量与函数都是外部符号，不进 `strings`——`kSecAttrAccessible` 在
+   `strings` 里 0 命中、在 `nm` 里有 4 条命中。**判定「有没有碰某个系统 API」查 `nm`，不要查 `strings`。**
 
 另有两条与 Android 篇共存的对照值，可直接拿来交叉验：
 
@@ -203,7 +206,7 @@ codesign -d --entitlements - --xml ios/app-tree/Payload/Claude.app/Claude | plut
 以下为其余约定：
 
 - **证据最小单位** `文件:行`（桌面端 `index.chunk-DzZc-q0x.js:130039`、CLI `mod-0365.js:544`、原生 `strings:13055`），并同时记录**原文片段**（grep 定位串）；行号仅对 `desktop/main-process-readable/` 有效，片段可跨格式化版本重定位。
-- 确定性标注：全仓统一用 `[Observed]`（有原文/行号证据）/ `[Inference]`（推断，须写明所依赖的 `[Observed]` 前提）。
+- 确定性标注：全仓默认用 `[Observed]`（有原文/行号证据）/ `[Inference]`（推断，须写明所依赖的 `[Observed]` 前提）。**`telemetry/ios.md` 采用更严的三档口径**（`[实证]` / `[文档]` / `[不判定]`，定义见该篇 §0.4）：`[不判定]` 必须写明该命题为何在本方法下不可观测，且正文不得出现「可能」「大概率」一类措辞。改 iOS 篇时按该篇口径，不要回退成 `[Inference]`。
 - 压缩成单行的文件（renderer `assets/*.js`、部分原始 chunk）不引行号，改给 ≤200 字符原文片段 + 可复现的 `grep -o` 形式。
 - 正文中文；代码标识符、命令、日志、字段名保持英文原样。
 - 单文件 >10,000 行或 >1MB 的目标（`DZ` 289,971 行、`cli/modules/mod-0365.js` ~4MB、`telemetry/native/*.strings.txt` 最大 ~6MB）一律先 grep 后小范围 read；`.js` 单行文件的深行号（例如 `DZ` 13 万行之后）用 `read <file>:<start>-<end>` 定点读取。
@@ -237,7 +240,7 @@ codesign -d --entitlements - --xml ios/app-tree/Payload/Claude.app/Claude | plut
 - **`linked.md`**（跨端关联）：§1 BYOK 未登录仍发出的请求 · §2 唯一机械 join · §3 关联路径逐条 · §4 已证伪机制 · §5 指纹面两端对照 · §6 切断措施 · §7 静态不可判定项
 - **`desktop-event-catalog.md`**：722 事件清单（数据附录）
 - **`android.md`**：Android 端（单独立篇，跨平台）
-- **`ios.md`**（Claude iOS）：§0 方法与三个坑 · §1 结论速览 · §2 通道全景 · §3 Sift 指纹（含越狱证据） · §4 Anthropic 自有遥测 · §5 Datadog RUM · §6 Sentry · §7 身份/绑定/远程控制面 · §8 身份锚点与跨端关联 · §9 复验与边界 · §10 负面清单 · §11 用户侧削减 · §12 三层分层 + 能力矩阵（Apple 文档 × 二进制）+ 换号关联判定
+- **`ios.md`**（Claude iOS）：§0 方法与三个坑 + 确定性口径（§0.4） · §1 结论速览 · §2 通道全景 · §3 Sift 指纹（含越狱证据） · §4 Anthropic 自有遥测 · §5 Datadog RUM · §6 Sentry · §7 身份/绑定/远程控制面 · §8 身份锚点与跨端关联 · §9 复验与边界（§9.3 抓包能闭合什么/看不到什么） · §10 负面清单 · §11 用户侧削减 · §12 三层分层 + 能力矩阵（Apple 文档 × 二进制）+ 换号关联判定
 - **`ios-event-catalog.md`**：900 事件清单（数据附录）
 - 每篇开头另有「全景：按使用场景看上行数据」，按用户实际使用方式组织同一批结论，供无完整上下文的读者快速建立整体图景。
 
