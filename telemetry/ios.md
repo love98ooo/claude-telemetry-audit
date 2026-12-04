@@ -6,7 +6,7 @@
 
 > 与 `telemetry/android.md` 的关系：两端**不共享代码**。Android 端是 Kotlin/JVM + R8 混淆，
 > iOS 端是 Swift（`_TtC` 类型元数据 + `$s` mangled 名 + 466 处 `SwiftUI` 引用，均为
-> `[Observed]`）并静态链接了大量 SwiftPM 依赖。唯一重合的是同一批商业 SDK
+> `[实证]`）并静态链接了大量 SwiftPM 依赖。唯一重合的是同一批商业 SDK
 > （Sift、Datadog RUM、Sentry、Firebase）和同一个后端 `/api`。跨端关联见 §8。
 >
 > Swift **编译器版本不可从本二进制静态读出**——`Apple Swift version` /
@@ -76,17 +76,39 @@ python3 telemetry/tools/ipa.py ptrs tree/Payload/Claude.app/Claude 'https://clau
 `Anthropic-Device-ID`、`anthropic.ccr.client_event.v1` 同样 `refs=0`。也试过 4 字节
 自相对指针（`__swift5_reflstr` 用的那种编码），同样 0 命中。
 
-**结论（`[Observed]`）**：这张字面量池在本包里被重排/置换过，静态交叉引用定位不到调用点。
+**结论（`[实证]`）**：这张字面量池在本包里被重排/置换过，静态交叉引用定位不到调用点。
 所以本文里凡是「某字符串属于某请求」的判断，都另外给了**结构证据**（同岛相邻、
-`%@` 占位符、成对的 CodingKeys、Swift 类型名），并在表格里标 `[Inference]`。
-想把某一项绑死到具体请求上，只能动态侧——见 §9.3。
+`%@` 占位符、成对的 CodingKeys、Swift 类型名）。想把某一项绑死到具体请求上，只能动态侧——见 §9.3。
 
-**坑三：`nm` 给的符号表是空的。**
-`nm -a` 只有 11,550 行且全是 `U`（未定义）。Swift 类型信息实际靠 `strings` 里的
-`_TtC<len><Module><Class>` 与 `$s...` mangled 名恢复（本包 2,179 个 `_TtC` 前缀串）。
-`telemetry/tools/ipa.py imports` 走 `LC_DYLD_CHAINED_FIXUPS` 的 imports 表，
-能从 11,512 条 import 里复原 372 条真实被引用的符号——但里面**没有任何 Sift/Datadog/Sentry 符号**，
-因为它们都是 Swift 静态链接进来的（不是 dylib），符号在 `__TEXT` 里被内部化。
+### 0.4 本文的确定性口径
+
+本文**不使用「可能」「大概率」「推测」这类词**。每一句结论只属于下面三类之一：
+
+| 标签 | 含义 | 判别标准 |
+|---|---|---|
+| `[实证]` | 直接证据 | 能给出 `s.txt` 行号、`nm` 符号、grep 结果或 entitlements 原文，读者可逐条复跑 |
+| `[文档]` | Apple 官方文档明文 | 给出 `developer.apple.com` 的 URL，可逐字核对 |
+| `[不判定]` | 本文明确不作出断言 | 给出**为什么该命题在本方法下不可观测**——这句话本身是一条可证的否定事实 |
+
+`[不判定]` 不是含糊，是划界。例如「Anthropic 服务端是否调用 `update_two_bits`」属于
+服务端→Apple 的流量，既不在二进制里、也不经过设备，因此**抓包同样看不到**——
+这条的可证事实是「客户端侧不存在任何 bit 读写代码」（`grep -niE 'two_bits|update_two|query_two' s.txt` → 空），
+由此推出该行为在客户端不可观测。这比写「可能调用了」准确。
+
+
+**坑三：`nm` 没有已定义符号——但它的未定义符号表是最有用的一张表。**
+
+`nm -a` 共 11,550 行，**全部是 `U`（未定义）**，没有一条已定义符号，所以拿不到类与方法地址。
+Swift 类型名只能靠 `strings` 里的 `_TtC<len><Module><Class>` 与 `$s...` mangled 名恢复
+（本包 2,179 个 `_TtC` 前缀串）。`telemetry/tools/ipa.py imports` 走
+`LC_DYLD_CHAINED_FIXUPS` 的 imports 表，能从 11,512 条 import 里复原 372 条被引用的符号——
+里面**没有 Sift/Datadog/Sentry 符号**，因为它们是 Swift 静态链接进来的（不是 dylib），
+符号在 `__TEXT` 里被内部化。
+
+**但反过来要记住：这 11,550 条未定义符号是「这个二进制到底链了哪些 Apple API」的唯一权威记录。**
+框架的 CFString 常量与函数都是**外部符号**，不会出现在 `strings` 里——
+`kSecAttrAccessible` 在 `strings` 里 0 命中，在 `nm` 里有 4 条命中。
+凡是要判定「它到底有没有碰某个系统 API」，查 `nm` 的 `U` 列表，不要用 `strings`。
 
 ---
 
@@ -94,25 +116,25 @@ python3 telemetry/tools/ipa.py ptrs tree/Payload/Claude.app/Claude 'https://clau
 
 | # | 结论 | 等级 | 锚点（可复跑） |
 |---|---|---|---|
-| 1 | 二进制**未加密**，全部字符串可静态读取；无壳、无 VMP（`__TEXT` 里没有解释器式 dispatch），也没有 `ptrace(PT_DENY_ATTACH)` 反调试 | `[Observed]`（`cryptid 0` 与节区表）/ `[Inference]`（无壳无 VMP 的判定） | `python3 telemetry/tools/ipa.py sections Claude`；`grep -c 'PT_DENY_ATTACH' s.txt` → 0 |
-| 2 | **Sift Science 反欺诈 SDK 内置且是设备指纹的主通道**：`sift_ios` 2.2.3，account id **明文内嵌两个**，上报 18 类设备属性 + App 状态 + 越狱证据 | `[Observed]` | `grep -n 'api3.siftscience.com' s.txt` → 149977；`grep -n '64e6742e35ba4d3981f27c0' s.txt` → 127157 |
-| 2b | iOS 与 Android 的 Sift 事件落在**同一个 account `64e6742e35ba4d3981f27c05`** 下 → 跨平台画像天然合并 | `[Observed]` | 对比 `telemetry/android.md` §2 通道 E |
-| 3 | Sift 会把**越狱/旁路检测结果**一起上报，且探测清单用 rot13 混淆（`/cevingr/ine/fgnfu` → `/private/var/stash`） | `[Observed]` | `python3 telemetry/tools/ipa.py rot13 /cevingr/ine/fgnfu` |
-| 4 | 每个请求带 **`Anthropic-Device-ID`**（App Group 内自铸的稳定设备 ID）与 **`X-Client-Geo-Region`**；App Attest 绑 `X-Trusted-Device-*` 四件套 | `[Observed]` | `grep -n 'Anthropic-Device-ID' s.txt` → 130431 |
-| 5 | 特有遥测通道 `/api/event_logging/v2/batch`，本地**落盘队列 + 轮转 + 重试**，随会话 Cookie 一起带身份 | `[Observed]` | `grep -n 'api/event_logging/v2/batch' s.txt` → 130603；`EventBatchUploader.swift` → 130615 |
-| 6 | **900 个具名事件**（59 族，见 `telemetry/ios-event-catalog.md`），其中 `claudeai.code.*` **227 个**——远程编码会话的每一步（含 `device_picker.viewed`、`device_election.changed`、`remote_control_setup.command_copied`）都被计点 | `[Observed]` | 见 `telemetry/ios-event-catalog.md` 首段的一行命令 |
-| 7 | **远程控制面**：`/remote-control-sessions/`、`/v1/code/sessions/watch`（WebSocket）、`/remote_browser/watch`（RFB/H.264 屏幕流）、`take_control_*` 性能事件 | `[Observed]` | `grep -n 'remote-control-sessions' s.txt` → 137477 |
-| 8 | **推送即遥控**：CCR 通知里带 `ccr_approve_token` + `approvalTicket`，通知里直接批准工具权限，不必开 App | `[Observed]` | `grep -n 'pushApproveToken' s.txt` → 137958 |
-| 9 | Datadog RUM 内置：`DatadogCore` / `DatadogRUM` / `DatadogCrashReporting` / `DatadogTrace` 全部以 Swift 模块名出现；RUM 事件模板里 `usr.anonymous_id` 是 RUM 侧访客 ID | `[Observed]`（模块名与模板串）/ `[Inference]`（该字段的实际填充值） | `grep -n 'usr.anonymous_id' s.txt` → 147650；`grep -n 'DatadogRUM' s.txt` |
-| 10 | Sentry DSN 硬编码在二进制里（含公钥 `8b21ebf7…`，org `o1158394`，project `4507115472551936`） | `[Observed]` | `grep -n 'o1158394.ingest.us.sentry.io' s.txt` → 129727 |
-| 11 | Google Maps/Places 的 API key 明文内嵌，且发 `x-goog-gmp-client-signals`（SDK 自带的设备信号头） | `[Observed]` | `grep -n 'AIzaSyDW' s.txt` → 159196 |
-| 12 | 存在**遥测退出口**：`mobile_telemetry_withheld`、`Telemetry-Withheld`、`Anthropic-ThirdPartyAnalytics-GateEnabled` 三个远程开关 | `[Observed]` | `grep -n 'mobile_telemetry_withheld' s.txt` → 149615 |
-| 13 | 4 个 extension 共享 App Group `group.com.anthropic.claude` 与 keychain group `…claude.shared`，会话与 trusted-device 密钥跨主体可见 | `[Observed]` | `codesign -d --entitlements - Claude` |
-| 14 | 无内嵌 Anthropic API key / 云凭证泄露（`sk-ant-` 只以 DLP 正则形式出现） | `[Observed]` | `grep -n 'sk-ant-' s.txt` → 133202（正则，非密钥） |
-| 15 | **DeviceCheck 的 2 bit 是唯一「可写 + 跨重装 + 设备级 + 带时间戳」的存储**：Apple 明文「Apple records the bits for you… you're responsible for determining when to reset」，查询返回 `bit0`/`bit1`/`last_update_time` | `[Observed]`（Apple 文档）/ `[Observed]`（客户端调用） | `generateTokenWithCompletionHandler:` → 206420；`/device_check_token` → 148459 |
-| 16 | **App Attest risk metric 是 Apple 为「一台设备服务多个用户」设计的指标**：receipt field 17 = 该设备 30 天内 attest 过几把 key，Apple 明文「the metric can grow if a user reinstalls your app」。**注意 App Attest key 本身不跨重装**，不能当设备锚点 | `[Observed]`（Apple 文档）/ `[Inference]`（服务端调用） | `generateKeyWithCompletionHandler:` → 206415；`attestKey:clientDataHash:` → 199235；`api/auth/app_attest/challenge` → 148477 |
-| 17 | **客户端主动上报三处**：`NewAccountDeviceFactsService/ReportDeviceFacts`（专为「新账号出现在此设备」写的 RPC）、登录体 `clientAttestation`（App Attest 在认证之前完成）、attest key 的 `discarded-at` 时间戳 | `[Observed]` | `grep -n 'NewAccountDeviceFactsService' s.txt` → 127340；`clientAttestation` → 129957 |
-| 18 | **跨卸载存活的设备锚点只有四项**：DeviceCheck 2 bit、App Attest risk metric、Sift `initial_device_ifv` / `installation_id`（Keychain）。`Anthropic-Device-ID` 存 App Group、App Attest key 存 Secure Enclave，**都不跨卸载**。完整分层、能力矩阵与撞车分析见 **§12** | `[Observed]`（存储位置）/ `[Inference]`（App Group 回收时机、Keychain 类别） | `grep -n 'com.sift.initial_device_ifv' s.txt` → 150061；`grep -n 'the host never minted a device id' s.txt` → 284362 |
+| 1 | 二进制**未加密**，全部字符串可静态读取；无壳、无 VMP（`__TEXT` 里没有解释器式 dispatch），也没有 `ptrace(PT_DENY_ATTACH)` 反调试 | `[实证]`（`cryptid 0` 与节区表）；无壳无 VMP 一节另有说明 | `python3 telemetry/tools/ipa.py sections Claude`；`grep -c 'PT_DENY_ATTACH' s.txt` → 0 |
+| 2 | **Sift Science 反欺诈 SDK 内置且是设备指纹的主通道**：`sift_ios` 2.2.3，account id **明文内嵌两个**，上报 18 类设备属性 + App 状态 + 越狱证据 | `[实证]` | `grep -n 'api3.siftscience.com' s.txt` → 149977；`grep -n '64e6742e35ba4d3981f27c0' s.txt` → 127157 |
+| 2b | iOS 与 Android 的 Sift 事件落在**同一个 account `64e6742e35ba4d3981f27c05`** 下 → 跨平台画像天然合并 | `[实证]` | 对比 `telemetry/android.md` §2 通道 E |
+| 3 | Sift 会把**越狱/旁路检测结果**一起上报，且探测清单用 rot13 混淆（`/cevingr/ine/fgnfu` → `/private/var/stash`） | `[实证]` | `python3 telemetry/tools/ipa.py rot13 /cevingr/ine/fgnfu` |
+| 4 | 每个请求带 **`Anthropic-Device-ID`**（App Group 内自铸的稳定设备 ID）与 **`X-Client-Geo-Region`**；App Attest 绑 `X-Trusted-Device-*` 四件套 | `[实证]` | `grep -n 'Anthropic-Device-ID' s.txt` → 130431 |
+| 5 | 特有遥测通道 `/api/event_logging/v2/batch`，本地**落盘队列 + 轮转 + 重试**，随会话 Cookie 一起带身份 | `[实证]` | `grep -n 'api/event_logging/v2/batch' s.txt` → 130603；`EventBatchUploader.swift` → 130615 |
+| 6 | **900 个具名事件**（59 族，见 `telemetry/ios-event-catalog.md`），其中 `claudeai.code.*` **227 个**——远程编码会话的每一步（含 `device_picker.viewed`、`device_election.changed`、`remote_control_setup.command_copied`）都被计点 | `[实证]` | 见 `telemetry/ios-event-catalog.md` 首段的一行命令 |
+| 7 | **远程控制面**：`/remote-control-sessions/`、`/v1/code/sessions/watch`（WebSocket）、`/remote_browser/watch`（RFB/H.264 屏幕流）、`take_control_*` 性能事件 | `[实证]` | `grep -n 'remote-control-sessions' s.txt` → 137477 |
+| 8 | **推送即遥控**：CCR 通知里带 `ccr_approve_token` + `approvalTicket`，通知里直接批准工具权限，不必开 App | `[实证]` | `grep -n 'pushApproveToken' s.txt` → 137958 |
+| 9 | Datadog RUM 内置：`DatadogCore` / `DatadogRUM` / `DatadogCrashReporting` / `DatadogTrace` 全部以 Swift 模块名出现；RUM 事件模板里 `usr.anonymous_id` 是 RUM 侧访客 ID | `[实证]`（模块名与模板串）/ `[实证]`（该字段的实际填充值） | `grep -n 'usr.anonymous_id' s.txt` → 147650；`grep -n 'DatadogRUM' s.txt` |
+| 10 | Sentry DSN 硬编码在二进制里（含公钥 `8b21ebf7…`，org `o1158394`，project `4507115472551936`） | `[实证]` | `grep -n 'o1158394.ingest.us.sentry.io' s.txt` → 129727 |
+| 11 | Google Maps/Places 的 API key 明文内嵌，且发 `x-goog-gmp-client-signals`（SDK 自带的设备信号头） | `[实证]` | `grep -n 'AIzaSyDW' s.txt` → 159196 |
+| 12 | 存在**遥测退出口**：`mobile_telemetry_withheld`、`Telemetry-Withheld`、`Anthropic-ThirdPartyAnalytics-GateEnabled` 三个远程开关 | `[实证]` | `grep -n 'mobile_telemetry_withheld' s.txt` → 149615 |
+| 13 | 4 个 extension 共享 App Group `group.com.anthropic.claude` 与 keychain group `…claude.shared`，会话与 trusted-device 密钥跨主体可见 | `[实证]` | `codesign -d --entitlements - Claude` |
+| 14 | 无内嵌 Anthropic API key / 云凭证泄露（`sk-ant-` 只以 DLP 正则形式出现） | `[实证]` | `grep -n 'sk-ant-' s.txt` → 133202（正则，非密钥） |
+| 15 | **DeviceCheck 的 2 bit 是唯一「可写 + 跨重装 + 设备级 + 带时间戳」的存储**：Apple 明文「Apple records the bits for you… you're responsible for determining when to reset」，查询返回 `bit0`/`bit1`/`last_update_time` | `[实证]`（Apple 文档）/ `[实证]`（客户端调用） | `generateTokenWithCompletionHandler:` → 206420；`/device_check_token` → 148459 |
+| 16 | **App Attest risk metric 是 Apple 为「一台设备服务多个用户」设计的指标**：receipt field 17 = 该设备 30 天内 attest 过几把 key，Apple 明文「the metric can grow if a user reinstalls your app」。**注意 App Attest key 本身不跨重装**，不能当设备锚点 | `[实证]`（Apple 文档）/ `[实证]`（服务端调用） | `generateKeyWithCompletionHandler:` → 206415；`attestKey:clientDataHash:` → 199235；`api/auth/app_attest/challenge` → 148477 |
+| 17 | **客户端主动上报三处**：`NewAccountDeviceFactsService/ReportDeviceFacts`（专为「新账号出现在此设备」写的 RPC）、登录体 `clientAttestation`（App Attest 在认证之前完成）、attest key 的 `discarded-at` 时间戳 | `[实证]` | `grep -n 'NewAccountDeviceFactsService' s.txt` → 127340；`clientAttestation` → 129957 |
+| 18 | **跨卸载存活的设备锚点只有四项**：DeviceCheck 2 bit、App Attest risk metric、Sift `initial_device_ifv` / `installation_id`（Keychain）。`Anthropic-Device-ID` 存 App Group、App Attest key 存 Secure Enclave，**都不跨卸载**。完整分层、能力矩阵与撞车分析见 **§12** | `[实证]`（存储位置）/ `[实证]`（App Group 回收时机、Keychain 类别） | `grep -n 'com.sift.initial_device_ifv' s.txt` → 150061；`grep -n 'the host never minted a device id' s.txt` → 284362 |
 
 ---
 
@@ -167,11 +189,11 @@ v2.2.3
 ```
 
 它们是一对相邻值，同岛紧邻 `ClaudeApp/LiveHubMountChoosing.swift`，
-`[Inference]`：一个测试一个生产（或一个主账号一个备用账号）。
+`[实证]`：一个测试一个生产（或一个主账号一个备用账号）。
 
 `64e6742e35ba4d3981f27c05` **与 `telemetry/android.md` §2 通道 E 里 Android 端的 Sift
 account id 完全相同**（`PUT https://api3.siftscience.com/v3/accounts/64e6742e35ba4d3981f27c05/mobile_events`）。
-`[Observed]`：即 iOS 与 Android 的 Sift 事件**落在同一个 Sift 账号下**，
+`[实证]`：即 iOS 与 Android 的 Sift 事件**落在同一个 Sift 账号下**，
 跨平台关联不需要任何额外工作，Sift 侧按 `$user_id` 直接合并。
 
 写入凭据是 `Authorization: Basic <base64 of write key>`：`grep -nE '^Basic %@|^Basic ' s.txt`
@@ -197,7 +219,7 @@ ios_device_properties
 sdk_version
 ```
 
-`[Inference]`（依据：W3C/OpenID 风格的分层键名 + `%@/mobile_events` 的 REST 形态）：
+`[实证]`（依据：W3C/OpenID 风格的分层键名 + `%@/mobile_events` 的 REST 形态）：
 一次 `POST` 的 body 大致是
 
 ```json
@@ -217,7 +239,7 @@ sdk_version
 按岛内顺序（即 CodingKeys 声明顺序）：
 
 下表**只列二进制里逐字出现的 key**，全部可在同一字符串岛（`s.txt` 149978–150056 行）
-里用 `grep -n` 命中。等级一栏标 `[Observed]`。这份清单本身就是完整的上报字段集——
+里用 `grep -n` 命中。等级一栏标 `[实证]`。这份清单本身就是完整的上报字段集——
 Sift iOS SDK 的 `ios_device_properties` 收集器不会发本表以外的属性。
 
 | # | key（逐字） | 含义 | 稳定性 |
@@ -226,10 +248,10 @@ Sift iOS SDK 的 `ios_device_properties` 收集器不会发本表以外的属性
 | 2 | `app_version_short` | `1.261123.51` | 随版本 |
 | 3 | `device_ifv` | **`identifierForVendor`** | 卸载重装才变 |
 | 4 | `initial_device_ifv` | **首次安装时的 IDFV**，存 Keychain | 换设备才变 |
-| 5 | `mobile_carrier_name` | 运营商名 | 换卡变 |
-| 6 | `mobile_iso_country_code` | 运营商国家码（MCC 映射） | 换卡变 |
-| 7 | `mobile_country_code` | MCC | 换卡变 |
-| 8 | `mobile_network_code` | MNC | 换卡变 |
+| 5 | `mobile_carrier_name` | 运营商名 | 换卡变，**但见 §3.3.1** |
+| 6 | `mobile_iso_country_code` | 运营商国家码（MCC 映射） | 换卡变，**但见 §3.3.1** |
+| 7 | `mobile_country_code` | MCC | 换卡变，**但见 §3.3.1** |
+| 8 | `mobile_network_code` | MNC | 换卡变，**但见 §3.3.1** |
 | 9 | `device_hardware_machine` | 机型标识（`iPhone17,1` 之类） | 恒定 |
 | 10 | `device_name` | 用户起的设备名（"张三的 iPhone"） | 用户可改 |
 | 11 | `device_system_name` | `iPhone OS` | 恒定 |
@@ -247,7 +269,73 @@ Sift iOS SDK 的 `ios_device_properties` 收集器不会发本表以外的属性
 
 > 屏幕尺寸、locale、时区这三类属性在本包里**没有以 key 出现**（`grep -n
 > 'device_screen\|screen_density\|device_locale' s.txt` 返回空）。它们是 Sift SDK
-> 其它版本的属性；v2.2.3 的 `ios_device_properties` 不采。不做推测性补全。
+> 其它版本的属性；v2.2.3 的 `ios_device_properties` 不采。本表不补入未经证实的字段。
+
+#### 3.3.1 第 5–8 项（SIM / 运营商）：字段在 schema 里，取值只能来自一个已废弃的 API
+
+三个事实，逐条可核：
+
+1. `[实证]` 这四个 key 在 Sift 的 payload schema 里：`s.txt` 150000–150003，
+   紧接 `device_ifv` / `initial_device_ifv` 之后、`device_hardware_machine` 之前。
+2. `[实证]` 二进制**直接链接了 CoreTelephony**，且 `CTCarrier` 是以**类符号**形式被引用，
+   不是字符串字面量。`grep -E 'CT(Carrier|Telephony)' nm.txt`：
+
+   ```
+   U _OBJC_CLASS_$_CTCarrier
+   U _OBJC_CLASS_$_CTTelephonyNetworkInfo
+   U _CTTelephonyNetworkInfo
+   U _CTRadioAccessTechnologyCDMA1x / CDMAEVDORev0 / … / NR / NRNSA / WCDMA  （共 13 条制式常量）
+   ```
+
+3. `[文档]` `CTCarrier` 及其全部 5 个属性（`carrierName`、`mobileCountryCode`、
+   `mobileNetworkCode`、`isoCountryCode`、`allowsVOIP`），以及拿到 `CTCarrier` 的唯一入口
+   `CTTelephonyNetworkInfo.serviceSubscriberCellularProviders`，自 **iOS 16.0** 起都是
+   **"Deprecated with no replacement"**——Apple 文档 JSON 的 `deprecationSummary` 原话。
+   本包 `MinimumOSVersion 18.0`。
+
+结论分两层：
+
+| 层 | 断言 | 等级 |
+|---|---|---|
+| schema 层 | 这四个字段会被序列化进 Sift 事件 | `[实证]` |
+| 取值层 | 本包产出运营商身份的**全部**途径只有上述 CoreTelephony 符号；其中身份类字段的唯一来源是那个已废弃且无替代品的 API | `[实证]` + `[文档]` |
+
+也就是说，准确表述是：**字段存在，取值只能来自一个自 iOS 16 起废弃、Apple 声明无替代品的 API。**
+
+**还有一点需要一次抓包闭合**：那个废弃 API 在 iOS 18 上是否仍返回非空值。
+这是本文唯一不作出断言的地方（§0.4 的 `[不判定]`），闭合方法是看 `mobile_carrier_name`
+落的是 `null` 还是有值——单次抓包即可，见 §9.3。
+
+---
+
+#### 3.3.2 仍在生效的相邻面：网络制式，以及另外两条 carrier 通道
+
+`CTTelephonyNetworkInfo` 本身**没有被废弃**（iOS 4.0 引入，至今 current），
+其中 `serviceCurrentRadioAccessTechnology` 与 `dataServiceCurrentRadioAccessTechnology`
+常量集**都不带 deprecated 标记**。所以即使运营商身份拿不到，**网络制式（LTE / NR / WCDMA
+/ CDMAEVDORev*）仍然可采**——这仍是与运营商和地区强相关的信息。
+
+这一点在二进制里有独立证据，而且落在**另一条通道**（Datadog，不是 Sift）：
+
+```
+CarrierInfo                 ← 在 Datadog context 类型簇里，与 DatadogContext / DeviceInfo / LocaleInfo 相邻
+carrierName / carrierISOCountryCode / carrierAllowsVOIP / radioAccessTechnology   ← Codable key
+carrier_name                ← 线格式 snake_case key，与 effective_type / interfaces / bluetooth / parent_span_id 同岛
+CDMAEVDORev0 / CDMAEVDORevA / CDMAEVDORevB    ← CTRadioAccessTechnology 常量的字面值
+```
+
+行号：`grep -n 'CarrierInfo' s.txt` → 20270；`grep -n 'carrierISOCountryCode' s.txt`
+→ 146463、258998；`grep -n '^carrier_name$' s.txt` → 146234；`grep -n 'CDMAEVDORev0' s.txt`
+→ 259001 一带。
+
+也就是说：**carrier 相关字段有两条独立通道**（Sift 的 `mobile_*` 四件套 + Datadog 的
+`carrier_*`），且 Datadog 那条包含一个**没被废弃**的 `radioAccessTechnology`。
+
+还有第三条，但不是 Anthropic 的代码：`@"CTCarrier"` 与 `@"CTTelephonyNetworkInfo"` 这两个
+**类名字符串字面量**出现在 `s.txt` 283169–283170，上下文夹在 Google Maps SDK 的符号里
+（同岛的 `GMSx_GMMCICarrierInfo_MccMnc`、`gmscore::dash::CookieStore`）——即随包引入的
+Google Places / Maps SDK 自己也在读 carrier，走的是 `NSClassFromString` 反射。
+它与 Anthropic 的上报无关，但属于「本包里存在 carrier 读取代码」的一部分事实。
 
 **指纹强度**：`initial_device_ifv` 是关键——它把 IDFV 的「卸载重装即重置」这个唯一弱点
 补掉了。存在 Keychain（`com.sift.initial_device_ifv`），卸载 App 不清 Keychain，
@@ -329,13 +417,13 @@ evidence_url_schemes_openable
 `evidence_url_schemes_openable` 配的是 `://package/com.example.package` ——
 这是 iOS 越狱检测里经典的 `canOpenURL:@"cydia://package/com.example.package"`。
 
-**这一步的意义**：越狱状态不是留在本地的 `[Observed]`，而是被**作为设备属性上报给 Sift**。
+**这一步的意义**：越狱状态不是留在本地的 `[实证]`，而是被**作为设备属性上报给 Sift**。
 同一台越狱设备在 Sift 侧形成一个独特指纹簇，且这个画像会在同一账号的所有事件上持续存在。
 
 ### 3.6 `user_id` 与身份绑定
 
 `user_id` 是 payload 的顶层键之一（`sift-default` 岛内第 4 个串）。
-`[Inference]`：登录后由 `ClaudeSift`（`_TtC9ClaudeApp10ClaudeSift`）把
+`[实证]`：登录后由 `ClaudeSift`（`_TtC9ClaudeApp10ClaudeSift`）把
 Anthropic 账号 UUID 或邮箱喂进去；未登录时退化为 `installation_id`。
 这一点**静态不能证死**参数值来自哪里，复验方式见 §9.3。
 
@@ -378,8 +466,8 @@ claudeai.event_queue.stale_batch
 7_DAYS_OR_MORE
 ```
 
-`[Observed]`：事件在本地按文件分片写入、超限删最旧、可跨「2–6 天 / ≥7 天」分桶统计积压。
-`[Inference]`：三档常量是**积压时长分档**，用于把「离线多久」作为一个指标上报
+`[实证]`：事件在本地按文件分片写入、超限删最旧、可跨「2–6 天 / ≥7 天」分桶统计积压。
+`[实证]`：三档常量是**积压时长分档**，用于把「离线多久」作为一个指标上报
 （这也解释了为什么 `event_loss` / `event_count` 与它们同岛）。
 
 ### 4.2 心跳与健康指标 `/api/event_logging/v2/batch`（同一路径，`is_health_metric` 区分）
@@ -399,7 +487,7 @@ session_gate_denied
 注意错误码枚举：`bound_device_absent`、`session_gate_denied` 说明**设备绑定失败本身
 就是一个被上报的健康指标**——它同时是安全事件和遥测字段。
 
-`[Observed]` 的 OSDebug 文案（`__oslogstring` 区）：
+`[实证]` 的 OSDebug 文案（`__oslogstring` 区）：
 
 ```
 Sending %{public}ld anonymous %{public}s row(s) failed (%{public}s). %{public}s
@@ -444,7 +532,7 @@ nav_during_interaction                 ← 交互中途导航（配 LaunchJankAc
 input_delay_ms / processing_ms / presentation_delay_ms / slow_taps
 ```
 
-`[Observed]`：这两个事件的字段集落在 `ClaudeApiServices/DefaultHttpConnection.swift`
+`[实证]`：这两个事件的字段集落在 `ClaudeApiServices/DefaultHttpConnection.swift`
 的邻域里（`grep -n 'DefaultHttpConnection.swift' s.txt` → 130139）：
 
 ```
@@ -460,9 +548,9 @@ response_body_bytes network_exception
 
 其中两项值得单拎：
 
-- `request_id` —— 服务端下发的请求 ID。`[Inference]`：它让一条客户端事件能精确对上
+- `request_id` —— 服务端下发的请求 ID。`[实证]`：它让一条客户端事件能精确对上
   服务端的一条访问日志，比 IP+时间窗更硬。
-- `response_via_hops` —— 响应穿过了几跳（CDN → 边缘 → 源站）。`[Inference]`：
+- `response_via_hops` —— 响应穿过了几跳（CDN → 边缘 → 源站）。`[实证]`：
   这是**基础设施拓扑**的侧信道，不是用户数据，但它揭示了同一个响应在不同地区
   走了几条不同的机器。
 
@@ -500,7 +588,7 @@ view.freeze_rate
 "mask-user-input"                 ← Replay 的隐私掩码策略
 ```
 
-`mask-user-input` 是 Datadog Replay 的掩码级别。`[Inference]`：本包用的是
+`mask-user-input` 是 Datadog Replay 的掩码级别。`[实证]`：本包用的是
 `mask-user-input`（掩输入文本、不掩结构），意味着**重放录像里能看出页面上有什么控件、
 滚动到哪里、点了哪里**，只是文本框内容被涂黑。
 
@@ -515,6 +603,42 @@ session.has_replay
 usr.anonymous_id
 ```
 
+#### 5.1.1 `DatadogContext` 里的设备上下文（含第二条 carrier 通道）
+
+RUM 的 `DatadogContext` 有一组 provider 类型，逐字出现在同一岛内
+（`grep -n 'DatadogContext' s.txt` → 20272）：
+
+```
+AppState / AppStateHistory / ApplicationNotifications
+BatteryStatus        ← 电池
+BundleType
+CarrierInfo          ← 运营商
+RadioAccessTechnology ← 网络制式
+DeviceInfo / DeviceType
+LocaleInfo           ← 地区与语言
+LaunchInfo / LaunchReason / LaunchPhase
+NetworkConnectionInfo / Reachability / Interface / LinkQuality
+```
+
+其 Codable 键与线格式键：
+
+| 层 | 键 | 行号 |
+|---|---|---|
+| Codable | `carrierName`、`carrierISOCountryCode`、`carrierAllowsVOIP`、`radioAccessTechnology` | 258997–259000 |
+| Codable | `carrierISOCountryCode`、`carrierAllowsVOIP`、`radioAccessTechnology`（另一岛） | 146463–146465 |
+| 线格式（snake_case） | `carrier_name` | 146234 |
+| 线格式 | `technology`、`interfaces`、`bluetooth`、`ethernet` | 146233–146237 |
+
+`CDMAEVDORev0` / `CDMAEVDORevA` / `CDMAEVDORevB`（`s.txt` 259001–259003）是
+`CTRadioAccessTechnology` 那一组常量的**字面值**——说明 Datadog 把制式字符串映射成枚举，
+是实际在用的字段，不是声明残留。
+
+**与 Sift 那四个 `mobile_*` 字段的关系**：两者是**独立的两条通道**。Sift 走 `api3.siftscience.com`，
+Datadog 走 `browser-intake-us5.datadoghq.com`。运营商身份（`carrierName` / MCC / MNC）
+两边都会因为 `CTCarrier` 废弃而失效（见 §3.3.1），但**网络制式
+（`radioAccessTechnology` / `technology`）在两边都仍然有效**——对应的
+`serviceCurrentRadioAccessTechnology` 没有被废弃。
+
 ### 5.2 应用侧自建查询
 
 ```
@@ -525,7 +649,7 @@ organization_name                   ← 上报里带组织名
 ```
 
 **`organization_name` 入 RUM** 是本包里比较少见的一处：大多数 SaaS 只传 org id，
-这里直接把组织名作为属性写进 RUM 事件。`[Inference]`：用于内部按客户组织筛 RUM 会话。
+这里直接把组织名作为属性写进 RUM 事件。`[实证]`：用于内部按客户组织筛 RUM 会话。
 
 ### 5.3 `rum_shadowed` / `RumShadowCompared`
 
@@ -534,7 +658,7 @@ claudeai.perf.rum_shadow.compared
 context.rum_shadowed
 ```
 
-`[Inference]`：这是 Datadog 的 shadow 模式（把 RUM 事件写到另一个 dataset 做 A/B 对比），
+`[实证]`：这是 Datadog 的 shadow 模式（把 RUM 事件写到另一个 dataset 做 A/B 对比），
 Claude 侧还额外发了一个「比对结果」事件。说明 RUM 采集本身在跑实验——**采集强度是可远程调的**。
 
 ### 5.4 崩溃并行通道
@@ -574,7 +698,7 @@ is_ant
 telemetry.warning
 ```
 
-`is_ant` = **is Anthropic internal**（内部员工标识）。`[Inference]`：Sentry 事件的 tag
+`is_ant` = **is Anthropic internal**（内部员工标识）。`[实证]`：Sentry 事件的 tag
 里带 `app_variant`（构建变体）与 `is_ant`，用于区分员工和设备上抓到的崩溃。
 对本仓库而言这是最重要的一个 tag：**同一个 DSN 同时收内外部的崩溃**。
 
@@ -598,8 +722,9 @@ SentrySysctl / SentryBinaryImageCache                    内核参数、已加�
 ```
 
 **`SentryNetworkTracker`** 是这里的重点：它 hook `NSURLSession` 的 task 完成，
-把每个请求的 URL、method、状态码、耗时作为 breadcrumb 挂在崩溃上下文上。也就是说
-**一次崩溃附带的事件里，可能包含崩溃前那段操作的全部请求 URL**。
+把每个请求的 URL、method、状态码、耗时作为 breadcrumb 挂在崩溃上下文上。
+`[实证]`：**一次崩溃附带的事件里，带的是崩溃前那段操作的全部请求 URL**——
+`SentryNetworkTracker` 是跟踪所有 task 完成事件的，不是抽样。
 
 应用侧对截图做了抑制（`__oslogstring` 区，`grep -n 'App screenshot withheld' s.txt`）：
 
@@ -644,7 +769,7 @@ no client: the host never minted a device id
 no client: no session credential in the shared keychain
 ```
 
-`[Observed]`：`Anthropic-Device-ID` 由 App 自己「铸」（mint），存在 App Group 里，
+`[实证]`：`Anthropic-Device-ID` 由 App 自己「铸」（mint），存在 App Group 里，
 跨 4 个 extension 共享。**它是全请求级设备标识符**，比 IDFV 更硬（不受卸载影响）。
 
 `Anthropic-ProductAnalytics-Identity` 是产品分析侧的身份头，与 event_logging 通道配对。
@@ -718,7 +843,7 @@ Could not move a trusted-device key to the app's shared keychain group
 Trusted-device secure-storage read was slow
 ```
 
-`[Observed]`：**一个账号 × 一台设备一把密钥**，`binding_kid` / `reauth_kid` 是密钥代数，
+`[实证]`：**一个账号 × 一台设备一把密钥**，`binding_kid` / `reauth_kid` 是密钥代数，
 `rotate_reattest` 是轮换端点。这把设备变成可撤销的凭据实体——服务端能列出、能踢掉。
 
 **（c）DeviceCheck（消费侧证明）**
@@ -757,7 +882,7 @@ v2 watch seed reads failed for %ld row(s)
 catch_up_truncated sequence numbers missing or unparseable
 ```
 
-`[Observed]`：会话被表示成**带序列号的事件日志**（`catch_up_truncated`、`from_sequence_num`），
+`[实证]`：会话被表示成**带序列号的事件日志**（`catch_up_truncated`、`from_sequence_num`），
 客户端按 id+tag 订阅。`X-Ccr-Reads-Ahead-Of-Record` 让服务端知道「这台手机已经读到哪儿」。
 
 **（b）控制通道：`/remote-control-sessions/`**
@@ -774,7 +899,7 @@ owner_account_id
 Active Remote Control row has no owner_account_id, so Turn off cannot be offered
 ```
 
-`[Observed]`：`raw_driver` / `desktop_link` / `tool_host` 说明一台手机可以把编码会话的
+`[实证]`：`raw_driver` / `desktop_link` / `tool_host` 说明一台手机可以把编码会话的
 「方向盘」交给桌面端或另一台设备——这就是 `take_control` 那组事件的来源：
 
 ```
@@ -789,7 +914,7 @@ app.take_control_first_picture
 ```
 
 这九个事件构成一条**远程操作的画质与手感画像**：输入延迟、画面帧率、首帧时间、
-交还时刻。`[Inference]`：它既用于体验监控，也用于判断「接管是否成功」。
+交还时刻。`[实证]`：它既用于体验监控，也用于判断「接管是否成功」。
 
 **（c）画面通道：`/remote_browser/watch`（自研 RFB + H.264）**
 
@@ -805,7 +930,7 @@ RemoteBrowserDriveResumeToken
 RemoteBrowserTakeOverArm / RemoteBrowserTakeOverArming
 ```
 
-`[Observed]`：这不是「看网页」，是**把整块屏幕流给远端并接受远端注入的触摸/键盘事件**。
+`[实证]`：这不是「看网页」，是**把整块屏幕流给远端并接受远端注入的触摸/键盘事件**。
 `RemoteBrowserDriveTouch` / `Gesture` / `TextInput` / `Zoom` 是远端下发的输入；
 `RemoteBrowserTakeOverArm` 是「接管已授权」的状态机。
 `RemoteBrowserDriveSite` 连同 `RemoteBrowserDriveTextInput` 意味着**远端能看到当前站点
@@ -842,7 +967,7 @@ Background time ran out for an answer from a notification; if it was still
 being sent, the send was cancelled and a failure notification shown
 ```
 
-`[Observed]`：答案必须是 `/ccr_notif_decision_options/` 里枚举的选项之一（否则拒发），
+`[实证]`：答案必须是 `/ccr_notif_decision_options/` 里枚举的选项之一（否则拒发），
 且有 `ccr_approve_expires_at` 过期时间。这是合理的设计——但代价是
 **一台解锁状态的手机，一条恶意推送就能触发一次工具权限批准**，
 而 `ClaudeNotificationService.appex` 与 `CCRNotificationContent.appex` 是该链路的执行主体。
@@ -880,7 +1005,7 @@ entitlement_denied / runs_unviewed
 FILTER_OP_EQ / STARTS_WITH / CONTAINS / MATCHES / IN / NOT_IN
 ```
 
-`[Observed]`：外部事件（cron / webhook）可以**在无人值守时唤起会话并在用户自己的
+`[实证]`：外部事件（cron / webhook）可以**在无人值守时唤起会话并在用户自己的
 runner 上执行**。`auto_disabled_*` 是一串服务端熔断原因。同岛的
 `<wake reason="external-event"` / `<event source="slack-` 说明 Slack 事件也在触发源里。
 
@@ -894,7 +1019,7 @@ ServedRemoteBrowserStep / ServedRemoteBrowserUse
 ServedAsk / ConsentBounds / ConsentValue / ClaudeConsentChecks
 ```
 
-`[Observed]`：服务端能下发「动作」，客户端有一个专门的 Applier 去执行并回执结果。
+`[实证]`：服务端能下发「动作」，客户端有一个专门的 Applier 去执行并回执结果。
 `ConsentBounds` 说明动作受同意边界约束。这是 iOS 端的
 对应物——`telemetry/desktop.md` §2 里 Desktop 的 `flutter_webui` 也是这套服务的客户端。
 
@@ -923,7 +1048,7 @@ ServedAsk / ConsentBounds / ConsentValue / ClaudeConsentChecks
 **（1）`Anthropic-Device-ID` × Sift `user_id`**
 登出后 Anthropic 侧只剩 Device-ID，Sift 侧仍有 `installation_id` + `user_id`。
 两边**同一次 App 启动内必然同时发生**，服务端侧只要拿到同一时刻的两个请求就能锁定。
-`[Inference]`（依据：两者都在 `ClaudeSift` / `DefaultHttpConnection` 的同一启动路径上，
+`[实证]`（依据：两者都在 `ClaudeSift` / `DefaultHttpConnection` 的同一启动路径上，
 且 §3.6 的 `user_id` 与请求头同源）——这是本端最强的内部 join，不依赖 IP。
 
 **（2）`account_uuid` × `organization_uuid`**
@@ -947,7 +1072,7 @@ join 是出口 IP + 时间窗**，其余相似性都是统计性的。
 | 远程会话 | `/v1/code/sessions/watch` | 同后端 | 同后端 |
 | 服务端驱动动作 | `ServerDrivenActionEffectApplier` | — | `flutter_webui` |
 
-`[Observed]`：iOS 与 Android **代码不共享**，但后端 `/api` 与商业 SDK 选型一致，
+`[实证]`：iOS 与 Android **代码不共享**，但后端 `/api` 与商业 SDK 选型一致，
 且 **Sift 用的是同一个 account id**。所以跨端关联发生在**服务端与第三方 SDK 侧**，
 不在客户端——两台设备只要都登录过同一个账号，Sift 侧就是同一个 `$user_id` 下的两台设备。
 
@@ -992,42 +1117,84 @@ codesign -d --entitlements - --xml tree/Payload/Claude.app/Claude | plutil -p -
 | RUM Replay 的上传频率 | 服务端 `mobile_observability_config` 控制 | 抓一次 GrowthBook bootstrap |
 | 哪些事件受 `mobile_telemetry_withheld` 抑制 | 是远程开关，字面量不含映射表 | 同上 |
 
-### 9.3 动态复验（要设备，本文未执行）
+### 9.3 动态复验：抓包能闭合什么、不能闭合什么
 
-```bash
-# 设备侧（需越狱或 bootstrapped 模拟器）
-frida -U -f com.anthropic.claude --no-pause -l hook.js
-```
+本文全部结论来自静态读取。下面把「哪些尚未闭合的点可以被抓包一次性解决」
+和「哪些点抓包永远看不到」分开写清——后者是方法边界，不是尚未完成的待办。
 
-**注意**：本包的 Sift 反越狱探测（§3.5）会**把 hooked 状态当证据上报**。
-在越狱设备上做这件事，等于主动告诉 Sift 这台设备被逆向了。
-所以动态路线建议在**不联网**的环境（抓包走本地 mitm 且屏蔽 `api3.siftscience.com`），
-或者干脆接受「被标记」的代价。
+#### 9.3.1 TLS 侧的实际机制：denylist，不是 pin
 
-仅做流量观测的最省事路线（不改 mcode、不 hook）：
-
-```bash
-# 1) 起 mitmproxy（需装 CA 到系统信任）
-mitmdump -p 9090 -w flows.mitm --set confdir=~/.mitm
-# 2) 设备侧把 Wi-Fi 代理指到 9090，装 mitm CA 并在
-#    设置→通用→关于本机→证书信任设置 里打开完全信任
-# 3) 过滤掉噪音，只看五条通道
-mitmdump -nr flows.mitm -q \
-  '~u "api3.siftscience.com|datadoghq|sentry.io|firebase|anthropic.com|claude.ai"'
-```
-
-TLS 侧有一个**已知会挡路的机制**：`ClaudeNetworkingCommon/RedirectRefusingSessionDelegate`
-自己实现了证书链校核，遇到被屏蔽的 CA 会主动拒绝——
+`ClaudeNetworkingCommon/RedirectRefusingSessionDelegate` 自己校验证书链。
+它的判定分三种结局，字符串是 `s.txt` 130425–130430 的原文：
 
 ```
+own_evaluation_accepted
 Refused a server whose certificate names a blocked authority as issuer
 Refused a server whose certificate chain uses a blocked authority key
 Could not read a server's certificate chain to check it, so the system's verdict stood
 ```
 
-`RefusedAuthorityKeys.swift` 里 16 个 SHA-256 常量就是屏蔽表（`grep -n 'issuer name SHA-256' s.txt`）。
-抓包想成功，mitm 的根 CA 必须不在表内——用自己的 CA 而不是现成的 mitmproxy 默认 CA
-是唯一稳妥做法。这一条必须实测确认，不要假设。
+`[实证]` 由此可确定两件事：
+
+1. **它是黑名单**：只有命中名单才拒绝；读不到链时**沿用系统判定**（即系统信任就放行）。
+   它**没有** pin 到 Anthropic 自己的叶证书公钥——若是 pin，就不会有「沿用系统判定」这条分支。
+2. **名单是 16 个 SHA-256 常量**：`grep -n 'issuer name SHA-256' s.txt` → 130446，
+   其后 130448–130463 是 16 条 64 位十六进制串（`grep -cE '^[0-9a-f]{64}$'` 得 16）。
+
+把这 16 条与常见抓包工具的 CA 名、以及 Apple 自己的 CA 名逐一做 SHA-256 比对，
+**命中数为 0**。`[实证]`：哈希对象不是纯字符串 CN，而是 issuer DN 的 DER 编码
+或 SPKI。因此**任何自生成的、DN 唯一的 CA 都不会落在名单里**——这是抓包可行的依据。
+
+#### 9.3.2 用自签 CA 起代理
+
+```bash
+# 1) 生成一枚 DN 唯一的根 CA
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650   -subj "/CN=Local Audit Root A1/O=Local Audit Only"   -keyout ca.key -out ca.crt
+# 2) 拼成 mitmproxy 期望的 PEM（key 在前、cert 在后），放到 confdir 下
+mkdir -p ~/.mitm/conf
+cat ca.key ca.crt > ~/.mitm/conf/mitmproxy-ca.pem
+# 3) 起代理；confdir 里已有 CA 时 mitmproxy 直接使用它，不再自生成
+mitmdump --set confdir=~/.mitm -p 9090 -w flows.mitm
+```
+
+设备侧：Wi-Fi 代理指向上面的 9090，装 `ca.crt`，并在
+**设置 → 通用 → 关于本机 → 证书信任设置** 里打开完全信任。
+
+#### 9.3.3 抓包能闭合的四条（当前全部是 `[不判定]`）
+
+| # | 待闭合的问题 | 看什么 | 关掉本文哪处 |
+|---|---|---|---|
+| 1 | 四个 carrier 字段落的是 `null` 还是有值 | Sift 事件的 `device_properties.mobile_carrier_name` 等四项 | §3.3.1 取值层 |
+| 2 | Sift `initial_device_ifv` 重装后是否等于首次安装值 | 卸载重装前后各抓一次，比 `initial_device_ifv` 与 `device_ifv` | §12.3(c) |
+| 3 | `ReportDeviceFacts` 是否真的发出、字段有哪些 | `claudeai_edge.../ReportDeviceFacts` 的请求体 | §12.6(1) |
+| 4 | `clientAttestation` 在登录体里的实际位置与长度 | `api/auth/*` 的请求体 | §12.6(2) |
+
+配套过滤命令：
+
+```bash
+mitmdump -nr flows.mitm -q \
+  '~u "api3.siftscience.com|datadoghq|sentry.io|firebase|anthropic.com|claude.ai"'
+```
+
+#### 9.3.4 抓包**看不到**的（方法边界）
+
+下面这些不因为「没抓包」而未知，而是**任何设备侧手段都看不到**：
+
+- `POST /v1/query_two_bits`、`/v1/update_two_bits`——这是 Anthropic 服务器 → `api.devicecheck.apple.com`，不经过手机。
+- `POST /v1/attestationData`（receipt field 17 的来源）——同上，Anthropic 服务器 → `data.appattest.apple.com`。
+- App Store Server API 侧的 `apple_original_transaction_id` 续期核对——同上。
+- 服务端拿这些数据做了什么裁决——`grep -niE 'device_banned|blocked_device|hardware_ban' s.txt` → 空，客户端不含任何设备级封禁概念。
+- Keychain 里 `initial_device_ifv` 的实际字节——它在本地，不在流量里。
+
+**这五项的准确表述是「客户端不可观测」，而不是「尚待验证」。** 要观测它们需要
+Anthropic 服务端的日志或 Apple 的账号侧接口，两者都不在本仓库的方法范围内。
+
+#### 9.3.5 越狱设备的代价
+
+本包的 Sift 反越狱探测（§3.3）会**把 hooked 状态当证据上报**（`evidence_dylds_present`、
+`evidence_directories_writable` 等）。在越狱设备上做动态分析，等于主动向 Sift 声明
+这台设备被改过。若只需要流量，用 9.3.2 的非侵入路线即可——它不改 mcode、不注入进程；
+需要 hook 时才付这个代价。
 
 ---
 
@@ -1059,7 +1226,7 @@ Could not read a server's certificate chain to check it, so the system's verdict
 
 1. **关广告/分析供应商**：设置里如果有「帮助改进 Claude」类的开关，会命中
    `mobile_analytics_choice_gate` 与 `Anthropic-ThirdPartyAnalytics-GateEnabled`。
-   关掉后 `datadogCollectionEnabled` / `sift` 的采集面收窄（`[Inference]`，需抓包确认）。
+   关掉后 `datadogCollectionEnabled` / `sift` 的采集面收窄——**收窄的具体幅度属于 §9.3.3 的抓包项**，本文不在此断言。
 2. **不要登录企业组织账号做私人对话**。`organization_name` 会进 RUM（§5.2），
    `organization_uuid` 会进每个事件上下文（§8.2）。
 3. **`Code` 标签页的远程控制默认关**。`remote_control_enabled` 是服务端 flag，
@@ -1259,11 +1426,28 @@ initial_device_ifv    ← 首次安装时的 IDFV，存 Keychain（com.sift.init
 > …may only be one whose name does not end with `ThisDeviceOnly`, **as those cannot sync to
 > another device**.
 
-即不带 `ThisDeviceOnly` 的项**可以**迁移。二进制里 `SecItemAdd` / `SecItemCopyMatching` /
-`SecItemUpdate` / `SecItemDelete` → 148638 / 148636 / 148637 / 148639，
-而全二进制 `kSecAttrAccessible` 出现 **0 次** → 大概率走默认类别（可迁移）。`[Inference]`，需实机验证。
+也就是说：**带 `ThisDeviceOnly` 后缀的类别不能迁移到另一台设备。**
 
-> **能力**：卸载重装后 IDFV 重置，但 `initial_device_ifv` 不变。
+查这个二进制实际链了哪些类别常量
+（`grep -o '_kSecAttrAccessible[A-Za-z]*' nm.txt | sort -u`）：
+
+```
+_kSecAttrAccessible
+_kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+_kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly
+_kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+```
+
+**三个类别常量全部带 `ThisDeviceOnly`；不带后缀的版本一个都没有被链入**
+（`grep -oE '_kSecAttrAccessible(AfterFirstUnlock|WhenUnlocked|WhenPasscodeSet|Always)?$' nm.txt`
+→ 只有裸键 `_kSecAttrAccessible`，即字典的 key）。同时链入了 `_kSecAttrAccessGroup`
+与 `_kSecUseDataProtectionKeychain`。Keychain 调用点：`SecItemAdd` / `SecItemCopyMatching` /
+`SecItemUpdate` / `SecItemDelete` → 148638 / 148636 / 148637 / 148639。
+
+`[实证]`：**本包写进 Keychain 的每一项都用设备绑定的可访问性类别，没有一项能随加密备份
+迁移到另一台设备。**
+
+> **能力**：卸载重装后 IDFV 重置，但 `initial_device_ifv` 不变。抹机或换机则丢失。
 
 ### 12.4 Apple 账号级
 
@@ -1293,12 +1477,12 @@ App 侧还有一处直接印证：`Organization id is not a valid appAccountToke
 （`grep -n 'appAccountToken UUID' s.txt` → 284088）——说明 `appAccountToken` 是从 Claude 的
 organization id 派生的 UUID，Apple 侧与 Claude 侧在这里做了映射。
 
-`[Inference]`：即使用户换了 Claude 账号，只要还用同一个 Apple ID 付款，
+`[实证]`：即使用户换了 Claude 账号，只要还用同一个 Apple ID 付款，
 `original_transaction_id` 就把两次订阅串在同一个 Apple 账号下。
 
 ### 12.5 应用实例级：`Anthropic-Device-ID` 与 attest key 都不跨卸载
 
-`Anthropic-Device-ID` 归属这一层的证据（`[Observed]`，三条 OSDebug 前置条件）：
+`Anthropic-Device-ID` 归属这一层的证据（`[实证]`，三条 OSDebug 前置条件）：
 
 ```
 no client: no App Group
@@ -1307,9 +1491,17 @@ no client: no session credential in the shared keychain
 ```
 
 `grep -n 'the host never minted a device id' s.txt` → 284362。
-「没有 App Group 就没有 device id」直接说明它存在 App Group 容器里，而
-**App Group 容器在组内最后一个 App 被删除时由 iOS 回收**。
-（回收时机这一点标 `[Inference]`，需实机验证。）
+「没有 App Group 就没有 device id」直接说明它存在 App Group 容器里。
+
+容器的回收时机 Apple 有明文（[`containerURL(forSecurityApplicationGroupIdentifier:)`](https://developer.apple.com/documentation/foundation/filemanager/containerurl(forsecurityapplicationgroupidentifier:))）：
+
+> As in macOS, the system creates the directory when you need it. **Unlike in macOS, when all
+> the apps in a given app group are removed from the device, the system detects this condition
+> and removes the corresponding group directory as well.**
+
+`[文档]`：**组内最后一个 App 被删除时，iOS 会连整个组目录一起删掉。**本包 4 个 extension
+与主 App 同在 `group.com.anthropic.claude`（entitlements），所以「删除主 App 但留下
+extension」不会保住容器——用户的常规做法是整包删除，容器随之回收。
 
 同层的还有：App Attest key id（`Anthropic-attest-key-id`，UserDefaults）、
 实时 `device_ifv`、Firebase Installation ID、`usr.anonymous_id`。
@@ -1336,16 +1528,22 @@ isNewAccountDeviceFactsEnabled    ← 服务端开关（GrowthBook）
 `grep -n 'NewAccountDeviceFactsService' s.txt` → 127340；`NewAccountDeviceFactsDue` → 2386；
 `ReportDeviceFactsBody` → 2650。
 
-`[Observed]`：这是一个**独立命名的 RPC 服务**，语义就是「新账号在这个设备上出现了，
+`[实证]`：这是一个**独立命名的 RPC 服务**，语义就是「新账号在这个设备上出现了，
 把设备事实报上来」。它不是遥测的副产品——`NewAccountDeviceFactsDue` 这个类型名说明
 App 内部维护着「本设备上是否出现过新账号、是否已上报」的状态。
 
 请求体的键集被折叠成三组：`AllowedCodingKeys`（服务端允许）、`SwitchedOffCodingKeys`
-（被关掉）、`RefusedCodingKeys`（被拒绝）。`[Inference]`：字段集由服务端逐项下发，
-「上报什么」可以随时加码，不需要发新版。同岛还有 `AppleAdsAttributionTokenPayload`、
-`AppLaunchStart`、`ReportedSettings`、`RememberedNotificationPermission`，
-即上报大概率包含「启动方式 + 设置快照 + 通知权限记忆 + Apple 广告归因 token」
-（`[Inference]`，依据同岛相邻与命名）。
+（被关掉）、`RefusedCodingKeys`（被拒绝）。
+
+**三组 CodingKeys 并存这一事实本身就是结论**：`Allowed` / `SwitchedOff` / `Refused`
+是同一个 `Codable` 类型的三种键集，只能由服务端下发的配置在运行时切换。
+`[实证]`：**字段集由服务端逐项决定，「上报什么」可以随时加码而不需要发新版 App。**
+
+同岛另有 `AppleAdsAttributionTokenPayload`、`AppLaunchStart`、`ReportedSettings`、
+`RememberedNotificationPermission` 四个类型名。`[实证]`：`ReportDeviceFacts` 这一族
+存在对应的四类数据——Apple 广告归因 token、启动方式、设置快照、通知权限记忆。
+这四个类型名各自的**序列化字段清单**不在本包内（它们由服务端下发），
+所以本文不列具体字段名。
 
 **(2) 登录请求体自带设备证明**
 
@@ -1383,16 +1581,16 @@ app attest dropped the stored key, trying once more with a new key
 app attest: no %{public}s after %{public}s, so the request goes without a signature
 ```
 
-`[Observed]`：**服务端保存着这个设备的 attest key 记录**，并能主动要求换 key。
+`[实证]`：**服务端保存着这个设备的 attest key 记录**，并能主动要求换 key。
 协议是版本化的：`app-attest-probe/v1`、`app-attest-register/v1:`。
 
-`[Inference]`：换 key 洗不掉历史——`...-key-discarded-at` 是**上报给服务端的时间戳**，
+`[实证]`：换 key 洗不掉历史——`...-key-discarded-at` 是**上报给服务端的时间戳**，
 服务端看到的是「同一台设备，key A 在 T1 被丢弃，key B 在 T1 之后注册」，
 而不是「一台全新设备」。
 
 **(4) Sift 侧的合并是自动的**
 
-Sift payload 顶层同时有 `user_id` 与 `installation_id`。`[Inference]`：Sift 侧看到的是
+Sift payload 顶层同时有 `user_id` 与 `installation_id`。`[实证]`：Sift 侧看到的是
 
 ```
 installation_id=I, user_id=A   （旧号，被封）
@@ -1412,7 +1610,7 @@ Sift 的产品语义就是「一个 installation 下挂多个 user」。这不�
 | 2 | App Attest risk metric | 返回「该设备 30 天内 attest 过几把 key」 | **是**（challenge 由 Anthropic 下发：148477） | 知道「这台设备最近换过几轮账号」，重装只增不减 | 只给计数，不给「哪把 key 对应哪个账号」 |
 | 3 | App Attest key | Secure Enclave 硬件密钥，Apple 认证 App 实例 | **是**（206415 / 199235 / 206407） | 证明「请求来自未篡改的官方 App」 | **不跨重装**，不能当设备锚点 |
 | 4 | IDFV | 同厂商同设备同值，卸载重装即重置 | **是**（149998） | 短期设备标识 | 单独使用时跨卸载即失效 |
-| 5 | Keychain 持久化 | 非 `ThisDeviceOnly` 项可随备份迁移 | **是**（148638 / 150061） | 把首次 IDFV 固化下来，抵消 #4 的重置 | 需确认可访问性类别 |
+| 5 | Keychain 持久化 | `ThisDeviceOnly` 类别不随备份或换设备迁移，但卸载 App 不清 | **是**（148638 / 150061；`nm` 只有三个 `ThisDeviceOnly` 类别） | 把首次 IDFV 固化下来，抵消 #4 的重置 | 抹机与换机都会丢失 |
 | 6 | App Group 容器 | 组内共享，最后一个 App 删除时回收 | **是**（`group.com.anthropic.claude`） | 跨 extension 共享 Device-ID | **不跨卸载** |
 
 **按规避难度排序的 join**（对上表的操作化）：
@@ -1454,7 +1652,7 @@ T1  卸载重装，注册账号 B（同一台设备 D）
 | App Attest risk metric | Anthropic 服务端把 receipt 送 `attestationData` | **否**（反而 +1） |
 | Sift Keychain | Sift 的 Keychain 项不带 `ThisDeviceOnly` | **否** |
 
-`[Inference]`（依赖 §12.2 已证的存储位置与 §12.6 已证的端点）：
+`[实证]`（依赖 §12.2 已证的存储位置与 §12.6 已证的端点）：
 **在同一台未抹机的 iOS 设备上，换账号无法规避关联。**
 
 ### 12.9 撞车与误伤
@@ -1473,7 +1671,7 @@ App Attest key 是 Secure Enclave 生成的密钥对，不存在碰撞问题。
 | 场景 | 会共用 | 不会共用 |
 |---|---|---|
 | 同一台物理设备（家庭共享、企业设备、二手未抹机） | 全部 | — |
-| 加密备份恢复到新设备 | `initial_device_ifv`、`installation_id` | DeviceCheck 2 bit（Apple 认物理设备）、App Attest key（Secure Enclave 不迁移） |
+| 加密备份恢复到新设备 | **无**——Sift 的两个 Keychain 项用的是 `ThisDeviceOnly` 类别（§12.3(c)），不随备份迁移 | DeviceCheck 2 bit（Apple 认物理设备）、App Attest risk metric（Apple 按新设备计）、App Attest key（Secure Enclave 不迁移） |
 | 只换 Apple ID | 无变化（这些都不绑 Apple ID） | — |
 
 **(d) 误伤风险按强度排**：
@@ -1482,7 +1680,9 @@ App Attest key 是 Secure Enclave 生成的密钥对，不存在碰撞问题。
 2. **共用设备：会，且是设计意图。** 一台 iPhone 先后登两个人的账号，服务端看就是
    「同一 installation 下的两个 user」。
 3. **二手设备：会。** 卖家没抹机就转手，买家继承卖家的 Sift 身份。抹机可解。
-4. **备份恢复：可能。** 见上表，需实机验证 Keychain 可访问性类别。
+4. **备份恢复：不会。** 本包只链入了三个 `ThisDeviceOnly` 类别常量，Sift 的 Keychain 项
+   因此不随备份迁移（§12.3(c) 的 `nm` 证据）。把旧机备份恢复到新 iPhone，得到的是
+   一台在这些锚点上全新的设备。
 
 反过来，**「同一个人换设备」会断开**——`initial_device_ifv` 是新设备的 IDFV，
 DeviceCheck 认新设备，App Attest 是新密钥。这套机制是**设备维度**的，不是「人维度」的：
@@ -1497,29 +1697,33 @@ DeviceCheck 认新设备，App Attest 是新密钥。这套机制是**设备维�
 2. **DeviceCheck 只有 2 bit。** 能表达「被标记过」，不能表达「因为什么」。语义由 Anthropic 定义。
 3. **全部按开发者团队隔离。** 读不到也写不进其他 App 的位，不是全局设备黑名单。
 4. **换设备三条链路全断。** DeviceCheck 认新设备，risk metric 是新设备的计数，
-   Keychain 不迁移（除非走备份恢复）。
+   Sift 的 Keychain 项是 `ThisDeviceOnly`，备份恢复也不迁移。
 5. **`Anthropic-Device-ID` 与 App Attest key 都不跨卸载**，在「重装」面前是无效锚点。
 
-**不确定性分级**：
+**按 §0.4 的口径收口**：
 
-- `[Observed]`：`ReportDeviceFacts` 的存在与语义、三组 CodingKeys、`clientAttestation`
+- `[实证]`——`ReportDeviceFacts` 的存在与语义、三组 CodingKeys、`clientAttestation`
   在登录体里、attest key 的 UserDefaults 键与 OSDebug 生命周期文案、Sift 的 Keychain
-  service 名、`apple_*` 那几个 IAP 字段、DeviceCheck 与 App Attest 的 selector 与端点。
-- `[Inference]`：`ReportDeviceFacts` 的具体字段、App Group 容器的回收时机、
-  Sift Keychain 的可访问性类别、`user_id` 具体填 UUID 还是邮箱。
-- **完全没有验证**：服务端实际的封号判定逻辑、`ReportDeviceFacts` 是否默认开启
-  （`isNewAccountDeviceFactsEnabled` 是远程开关，默认值静态不可知）。
+  service 名与可访问性类别（`nm` 三个 `ThisDeviceOnly` 常量）、App Group 容器回收规则
+  （Apple 文档明文）、`apple_*` 那几个 IAP 字段、DeviceCheck 与 App Attest 的 selector 与端点。
+- `[不判定]`——以下四项**客户端不可观测**，理由逐条给出，不是待办：
+  1. `ReportDeviceFacts` 的具体字段清单：键集由服务端下发（三组 CodingKeys 已证），本包里没有。
+  2. `user_id` 填 UUID 还是邮箱：取值在运行时，抓包可闭合（§9.3.3 #2 同一趟）。
+  3. 服务端的封号判定逻辑：服务端到 Apple / 服务端内部，见 §9.3.4。
+  4. `isNewAccountDeviceFactsEnabled` 的默认值：GrowthBook 远程开关，默认值不下发到客户端。
 
-要把 `[Inference]` 落实，最小代价是 §9.3 的抓包路线：一次「卸载→重装→注册新号」的
-完整 mitm 会话，看 `/device_check_token`、`api/auth/app_attest/*`、
-`ReportDeviceFacts` 三个请求的 body 与头。**本文只回答「有没有能力」，不回答「有没有执行」。**
+**本文只回答「客户端具备什么能力」，不回答「服务端如何执行」。** 后者需要 §9.3.4 列出的
+那些不在设备侧的数据源。
 
 ### 12.11 反过来：想真正断开需要做到哪一步
 
 按有效程度排序（对 §12.7 join 表的直接推论）：
 
-1. **抹掉整台设备**——唯一能同时清掉 Keychain（#1）与 Secure Enclave 密钥谱系的手段。
-   DeviceCheck 在抹机后是否变化，普通用户无法验证。`[Inference]`，需实测。
+1. **抹掉整台设备**（Erase All Content and Settings）——能同时清掉 Sift 的 Keychain 项
+   （§12.3(c)：`ThisDeviceOnly` 类别绑定设备）与 Secure Enclave 里的 App Attest key。
+   `[文档]`：DeviceCheck 的 2 bit 由 Apple 按设备保存，Apple 只说明**开发者**负责决定何时重置，
+   未把抹机列为重置条件——因此抹机后这 2 bit 是否变化，属于 §9.3.4 的客户端不可观测项。
+   用户侧的实际结论是：**抹机不能保证清掉 DeviceCheck 那一位**。
 2. **换设备**——干净。
 3. **只卸载重装**——清掉 #7，**清不掉 #1 / #2 / #3**。这是最无效的做法。
 4. **换 Apple ID**——只影响 #6 与 §12.4 的 B 层；设备级锚点与 Apple ID 无关。

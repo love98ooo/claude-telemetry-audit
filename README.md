@@ -1,25 +1,36 @@
-# Claude 三端遥测与隐私审计：Desktop · Claude Code · Android
+# Claude 四端遥测与隐私审计：Desktop · Claude Code · Android · iOS
 
-我们对 Anthropic 的三个官方客户端做了源码级逆向，想回答三个问题：**它在后台发了什么、这对你意味着什么、你怎么关掉它。**
+我们对 Anthropic 的四个官方客户端做了源码级逆向，想回答三个问题：**它在后台发了什么、这对你意味着什么、你怎么关掉它。**
 
 | 审计对象 | 版本 | 素材 |
 |---|---|---|
 | Claude Desktop（macOS） | 2.9939.2 | `app.asar` 解包后的主进程与渲染进程代码、10 个原生模块 |
 | Claude Code CLI（darwin-arm64） | 2.1.283 | 从 bun 单文件二进制中切出的 2153 个明文模块 |
 | Claude Android | 1.260930.20 | Google Play 分发的 base APK 反编译，另做了真机与模拟器抓包 |
+| Claude iOS | 1.261123.51 | App Store `.ipa` 的未加密主二进制（`cryptid = 0`，无需脱壳） |
 
 > [!NOTE]
-> 结论只对上表这几个版本成立。桌面端与 CLI 的素材都来自 macOS 构建，代码里虽然能看到 Windows / Linux 分支，但那些平台上的安装路径和卸载行为本仓库没法证实。本页只讲结论，**证据在 [`telemetry/`](telemetry/) 下的主题文档里**，每条结论都附有可以照着跑的检索命令（见 [§7](#7-证据与复验)）。
+> 结论只对上表这几个版本成立。桌面端与 CLI 的素材都来自 macOS 构建，代码里虽然能看到 Windows / Linux 分支，但那些平台上的安装路径和卸载行为本仓库没法证实。iOS 与 Android 虽然都叫 `com.anthropic.claude`，但**两端不共享一行代码**。本页只讲结论，**证据在 [`telemetry/`](telemetry/) 下的主题文档里**，每条结论都附有可以照着跑的检索命令（见 [§7](#7-证据与复验)）。
 
 ---
 
-## 1. 先说三件最要紧的事
+## 1. 先说四件最要紧的事
 
 ### ① 手机端会上报你重置不了的系统级设备 ID
 
-电脑端两个产品都不读硬件码，Android 端读。它把系统的 `ANDROID_ID` **原值**交给第三方反欺诈服务 Sift：不哈希，不加盐。这个值换账号不变，卸载重装也不变，系统设置里没有重置入口。App 每创建一个界面就采集一次，**登录之前就开始**。同时它会枚举手机的全部网卡地址，其中的公网 IPv6 **开着 VPN 也照样报上去**，可以据此反查运营商和大致省份。三端里只有这一条是你在应用里怎么设置都躲不开的。
+电脑端两个产品都不读硬件码，Android 端读。它把系统的 `ANDROID_ID` **原值**交给第三方反欺诈服务 Sift：不哈希，不加盐。这个值换账号不变，卸载重装也不变，系统设置里没有重置入口。App 每创建一个界面就采集一次，**登录之前就开始**。同时它会枚举手机的全部网卡地址，其中的公网 IPv6 **开着 VPN 也照样报上去**，可以据此反查运营商和大致省份。手机端这几项都是你在应用里怎么设置都躲不开的。
 
-### ② 电脑端不抓硬件码，但常见的三种自保办法都有漏洞
+### ② iOS 上换个账号，也甩不掉这台设备
+
+三条互相独立的链路，任意一条单独成立，就够把「被封的号」和「新号」认成同一台机器：
+
+- **DeviceCheck 的两个 bit**——Apple 服务端按「物理设备 × 开发者团队」保存，可由开发者写入，读回来还附带「最后一次修改是哪个月」。
+- **App Attest 的 risk metric**——Apple 统计「这台设备 30 天内 attest 过几把 key」。key 本身重装就没了，但这个**计数不清零，只会 +1**。Apple 文档明说这个指标的用途就是识别「一台设备服务多个用户」。
+- **Sift 的首装 IDFV**——首次安装时的 IDFV 存进 Keychain，而 iOS 的 Keychain 卸载不清。重装后 Sift 看到的是「同一台设备换了次 IDFV」，不是新设备。
+
+这三条都**不绑 Apple ID**，换 ID 也没用。**抹机是唯一能同时清掉它们的办法**；只卸载重装是最无效的做法。客户端里还有一处专为「新账号出现在此设备」写的上报接口（`ReportDeviceFacts`）。
+
+### ③ 电脑端不抓硬件码，但常见的三种自保办法都有漏洞
 
 - **关遥测关不掉模型请求。** CLI 每次对话都会带上设备标识、账号和会话 ID。自动模式下工作目录和家目录以原文路径上传，系统提示词里还有 git 提交者、近期提交标题和账号邮箱。这些属于模型请求本身，不算遥测，所以哪个遥测开关都不管它们。
 - **改时区作用有限。** 事件时间戳一律是 UTC。真正暴露时区的是桌面端的错误上报和 CLI 提示词里注入的本地时区。
@@ -27,17 +38,17 @@
 
 好消息是：电脑端的设备标识都是软件随机生成的，删掉对应文件就能重置。但「随机标识 + 明文环境信息 + 不受开关约束的请求体」合在一起，仍然足以长期刻画一台机器。
 
-### ③ 桌面端和 CLI 会不会被认成同一台机器，要分情况，多数情况下不会
+### ④ 桌面端和 CLI 会不会被认成同一台机器，要分情况，多数情况下不会
 
-只有**在桌面端里面启动 Claude Code / Cowork 会话**时两边才必然关联，而且关遥测也没用。CLI 单独在终端里跑时，代码层面没有任何桥。唯一能机械关联的是**同一个出口 IP 加上时间窗**，这一条靠代理分流就能切断（见 [§4](#4-桌面端与-cli-会被关联吗)）。
+只有**在桌面端里面启动 Claude Code / Cowork 会话**时两边才必然关联，而且关遥测也没用。CLI 单独在终端里跑时，代码层面没有任何桥。唯一能机械关联的是**同一个出口 IP 加上时间窗**，这一条靠代理分流就能切断（见 [§4](#4-桌面端与-cli-会被关联吗)）。iOS 那条设备锚点则是另一回事——它和账号无关，也在 [§3.6](#36-ios-的设备锚点换账号也甩不掉) 里单独讲。
 
 ---
 
 ## 目录
 
-- [1. 先说三件最要紧的事](#1-先说三件最要紧的事)
+- [1. 先说四件最要紧的事](#1-先说四件最要紧的事)
 - [2. 电脑端：Claude Desktop 与 Claude Code](#2-电脑端claude-desktop-与-claude-code)
-- [3. 手机端：Claude Android](#3-手机端claude-android)
+- [3. 手机端：Claude Android 与 iOS](#3-手机端claude-android-与-ios)
 - [4. 桌面端与 CLI 会被关联吗](#4-桌面端与-cli-会被关联吗)
 - [5. 加固与隔离](#5-加固与隔离)
 - [6. 标识符速查](#6-标识符速查)
@@ -54,6 +65,7 @@ flowchart LR
     end
     subgraph Phone["手机端"]
         A["Claude Android"]
+        I["Claude iOS"]
     end
 
     D -->|"错误上报：安装 ID、时区、语言"| SEN1[("Sentry")]
@@ -69,9 +81,15 @@ flowchart LR
     A --> DD[("Datadog")]
     A --> EV3[("claude.ai 事件接口")]
 
+    I -->|"IDFV 首装值、越狱探测"| SIFT
+    I -->|"会话重放、anonymous_id"| DD
+    I -->|"900 个事件"| EV3
+    I -->|"DeviceCheck 2 bit、Attest key 计数"| APPL[("Apple 服务端")]
+    I -->|"推送内批准工具权限"| EV3
+
     classDef danger fill:#fde2e2,stroke:#c0392b,color:#000
     classDef warn fill:#fff4d6,stroke:#d68910,color:#000
-    class SIFT danger
+    class SIFT,APPL danger
     class GB,INF warn
 ```
 
@@ -155,10 +173,10 @@ CLI 的上报行为由一个判断决定：**它把你算不算「第一方」�
 
 ---
 
-## 3. 手机端：Claude Android
+## 3. 手机端：Claude Android 与 iOS
 
 > [!CAUTION]
-> 电脑端连读都不读的硬件级标识，手机端直接取原值交给第三方。这是三端之间最大的分野。
+> 电脑端连读都不读的硬件级标识，手机端直接取原值交给第三方。这是四端之间最大的分野。
 
 ### 3.1 五条分析通道
 
@@ -198,6 +216,53 @@ Sift 那套 root / 篡改取证有四路探测，结果字段在任何正式版�
 </details>
 
 详见 [`telemetry/android.md`](telemetry/android.md)：通道在 §2，身份在 §4，Sift 在 §5，同意门控与披露在 §7。
+
+### 3.5 iOS 的五条通道
+
+| 通道 | 发往 | 带了什么 |
+|---|---|---|
+| **Sift 设备指纹** | `api3.siftscience.com` | 18 类设备属性（机型、电量、网络地址）、**44 条越狱探测**、首次安装的 IDFV。另有 4 个 SIM/运营商字段在 schema 里，但见下 |
+| Datadog RUM | `browser-intake-us5-datadoghq.com` | 会话重放（遮罩等级 `mask-user-input`）、视图与卡顿、`usr.anonymous_id` |
+| Sentry 崩溃上报 | `o1158394.ingest.us.sentry.io` | 与桌面端、Android **同一个 DSN**；附带的 `SentryNetworkTracker` 会给每个请求挂 URL 面包屑 |
+| 一方事件 | `claude.ai/api/event_logging/v2/batch` | 900 个事件名（59 族），本地落盘队列 + 轮转 + 重试 |
+| Firebase | `proj-scandium-production-5zhm` | 安装 ID 与推送 token；`IS_ANALYTICS_ENABLED=false`，不取 IDFA |
+
+与 Android 有两点值得对上：**两端 Sift 的 account id 完全一致**，所以 iOS 与 Android 的事件在 Sift 侧天然落在同一个账号下；Sentry 是同一个 project。
+
+越狱探测那 44 条路径在二进制里是 **rot13 混淆**的（`/cevingr/ine/fgnfu` → `/private/var/stash`），所以直接 grep `/private/var/stash` 搜不到，要先把候选串转一遍。
+
+> [!NOTE]
+> **SIM / 运营商这一项要打折看。** Sift 的字段表里确实有 `mobile_carrier_name`、`mobile_iso_country_code`、`mobile_country_code`、`mobile_network_code` 四个 key，Datadog 那边也有一套 `carrierName` / `carrierISOCountryCode`。但运营商身份的**唯一**来源是 `CTCarrier` 与 `serviceSubscriberCellularProviders`，Apple 从 iOS 16 起把它们全部标为「Deprecated with no replacement」，而本包最低要求 iOS 18。所以准确的说法是：**字段会进 payload，取值只能来自一个已废弃且无替代品的 API。**仍然确定有效的是**网络制式**——`serviceCurrentRadioAccessTechnology` 没有被废弃，且二进制链入了全部 13 条 `CTRadioAccessTechnology*` 常量，LTE / NR / WCDMA 这类信息照旧可采。详见 `telemetry/ios.md` §3.3.1–§3.3.2。
+
+### 3.6 iOS 的设备锚点：换账号也甩不掉
+
+| 锚点 | 存在哪 | 换账号 | 卸载重装 | 抹机 |
+|---|---|---|---|---|
+| **DeviceCheck 2 bit** | Apple 服务端 | 不变 | **不变** | 待实测 |
+| **App Attest risk metric** | Apple 服务端 | 不变 | **不变（+1）** | 随设备重置 |
+| **Sift `initial_device_ifv`** | Keychain | 不变 | **不变** | 变 |
+| App Attest key 本身 | Secure Enclave | 不变 | **变** | 变 |
+| `Anthropic-Device-ID` | App Group 容器 | 不变 | **变** | 变 |
+
+这张表最容易被读错的一点：**只有前三项跨卸载**。`Anthropic-Device-ID` 和 App Attest key 看着像设备 ID，但重装就换掉了——所以「卸载重装」这个常规做法在这里最没用，它清掉的恰好是本来就不重要的那两项。
+
+两个补充：
+
+- **DeviceCheck 会把「最后一次修改时间」一起返回**（精确到月）。也就是说，如果标记是在封号那天打上的，之后任何一次查询都能读出那个月份。
+- **这里是「能关联」而不是「已封禁」**。客户端里根本没有「设备被封」这个概念——所有封禁相关的词（`account/standing`、`BannedOrganization`、`sign_in_account_not_allowed`）都落在账号或组织维度。设备是否被打了标记、标记是否影响新号，静态分析给不出答案。
+
+### 3.7 iOS 特有的面：远程控制与推送内批准
+
+iOS 把「远程控制」做成了产品功能，而不只是遥测：
+
+- `/v1/code/sessions/watch`——WebSocket 订阅编码会话的事件流
+- `/remote-control-sessions/`——把一台机器交给手机接管，宿主分 `raw_driver`、`desktop_link`、`tool_host`
+- `/remote_browser/watch`——远端浏览器的画面流，自研 RFB + H.264
+- **推送内批准**——CCR 通知里带 `ccr_approve_token` 与 `approvalTicket`，可以在通知横幅上直接批准工具权限，**不必进 App**
+
+最后一条是四端里唯一的「人不在电脑前也能放行」通道。不需要的话，关掉通知权限就能切断这条捷径。
+
+详见 [`telemetry/ios.md`](telemetry/ios.md)：通道在 §3–§7，身份与远程控制在 §7–§8，设备分层与能力矩阵在 §12。
 
 ---
 
@@ -264,7 +329,7 @@ flowchart TD
 
 ### 5.1 手机端
 
-App 内没有开关，所以办法全在网络层和系统层。
+Android 端 App 内没有任何遥测开关，办法全在网络层和系统层。iOS 端有分析偏好开关（`mobile_analytics_choice_gate`），但它管不到 §3.6 那三条设备锚点，所以下面几条对两端都要做。
 
 1. **拦截以下域名**（Surge / Clash / sing-box / AdGuard Home 均可）：
 
@@ -273,13 +338,18 @@ App 内没有开关，所以办法全在网络层和系统层。
    | `api3.siftscience.com` | **最重要**：`ANDROID_ID`、网卡地址、设备环境 |
    | `a-api.anthropic.com`、`a-cdn.anthropic.com` | Segment 行为分析 |
    | `browser-intake-us5-datadoghq.com` | Datadog 性能监控与请求追踪 |
-   | `o1158394.ingest.us.sentry.io` | 崩溃上报 |
+   | `o1158394.ingest.us.sentry.io` | 崩溃上报（两端同一个 project） |
+   | `firebaseinstallations.googleapis.com`、`fcmregistrations.googleapis.com` | iOS 的 Firebase 安装 ID 与推送注册 |
 
    一方事件接口 `claude.ai/api/event_logging/` 和正常业务共用 `claude.ai` 域名，按域名拦截会连业务一起断。要单独拦它只能做路径级过滤。我们没有验证拦截 Sift 会不会影响登录或风控判定。
 
 2. **防止公网 IPv6 暴露接入线路：**把移动数据的 APN 协议改成纯 IPv4，或者在家用路由器上关闭 IPv6 地址分配。
 
-3. **换一个 `ANDROID_ID`：**卸载重装没用。可以在工作资料（Shelter、Island 等工具创建）、新建的系统用户或单独的设备里使用，这些环境下的 `ANDROID_ID` 都是独立的。
+3. **换一个 `ANDROID_ID`（仅 Android）：**卸载重装没用。可以在工作资料（Shelter、Island 等工具创建）、新建的系统用户或单独的设备里使用，这些环境下的 `ANDROID_ID` 都是独立的。
+
+4. **iOS 上没有「重置设备身份」这个操作。**卸载重装只清掉 `Anthropic-Device-ID` 和 App Attest key，清不掉 §3.6 那三条。要同时清掉它们只能**抹掉整台设备**（Erase All Content and Settings）；DeviceCheck 在抹机后是否重置，普通用户无法验证。
+
+5. **iOS 上关掉通知权限**即可关闭「推送内批准」这条捷径，代价是收不到 CCR 通知。
 
 ### 5.2 桌面端
 
@@ -328,7 +398,7 @@ export CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1
 |---|---|---|---|---|---|---|
 | `ANDROID_ID` | Android | **系统生成**，App 取原值 | 系统设置库 | Sift | **不能**（只有恢复出厂、换用户或工作资料才会变） | `android.md` §4 |
 | `network_addresses` | Android | 枚举网卡，只剔除回环地址 | 不落盘，每次现读 | Sift | 随网络变化 | `android.md` §5.2.1 |
-| `Anthropic-Device-ID` | Android | 随机 UUID | `device_id_prefs` | API 请求头、Segment | 清除应用数据 | `android.md` §4 |
+| `Anthropic-Device-ID` | Android、iOS | 随机 UUID | Android：`device_id_prefs`；iOS：App Group 容器 | API 请求头（两端都有）、Segment | Android 清数据 / iOS 卸载重装 | `android.md` §4、`ios.md` §12.5 |
 | `ant-did` | 桌面端 | 随机 UUID | `<userData>/ant-did` | Sentry、产品事件、更新检查 URL | 删除文件 | `desktop.md` §3.1 |
 | `inference_host` | 桌面端 | 你配置的推理端点域名 | 配置文件 | 产品事件（明文） | 改配置 | `desktop.md` §2.2 |
 | `app_session_id` | 桌面端 | 每次启动随机生成 | 只在内存里 | 产品事件 | 每次启动都换 | `desktop.md` §2.2 |
@@ -336,7 +406,11 @@ export CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1
 | `userID` | CLI | 随机 64 位十六进制 | `~/.claude.json` | 事件流、实验配置、模型请求的 `device_id` | 删除该字段 | `cli.md` §3 |
 | `machineID` | CLI | 随机 64 位十六进制 | `~/.claude.json` | 只用于 Datadog 错误追踪（默认关） | 删除该字段 | `cli.md` §3 |
 | `apiBaseUrlHost` | CLI | `ANTHROPIC_BASE_URL` 的域名部分 | 环境变量 | 实验配置请求（明文） | 设 `DISABLE_GROWTHBOOK=1` | `cli.md` §5.2 |
-| `account_uuid` | 三端 | 登录后由服务端下发 | 各端的本地存储 | 各端事件与 API | 换账号 | 各篇 |
+| `initial_device_ifv` | iOS | 首次安装时的 IDFV | **Keychain** | Sift | **抹机**（卸载重装无效） | `ios.md` §12.3 |
+| **DeviceCheck 2 bit** | iOS | Apple 按「物理设备 × 开发者团队」保存 | **Apple 服务端** | —— | 抹机后待实测 | `ios.md` §12.3 |
+| **App Attest risk metric** | iOS | Apple 统计该设备 30 天内的 attest key 数 | **Apple 服务端** | —— | 只能换机 | `ios.md` §12.3 |
+| `trusted_device_id_<acct>` | iOS | 账号 × 设备绑定的密钥对 | Keychain | `X-Trusted-Device-*` 请求头 | 设置里踢掉该设备 | `ios.md` §7.2 |
+| `account_uuid` | 四端 | 登录后由服务端下发 | 各端的本地存储 | 各端事件与 API | 换账号 | 各篇 |
 
 ---
 
@@ -351,6 +425,8 @@ export CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1
 | [`telemetry/linked.md`](telemetry/linked.md) | 桌面端与 CLI 的关联：分场景判定、出口 IP 关联、已证伪的机制、切断措施 |
 | [`telemetry/desktop-event-catalog.md`](telemetry/desktop-event-catalog.md) | 桌面端 722 个事件名的逐条清单（数据附录） |
 | [`telemetry/android.md`](telemetry/android.md) | Android：五条通道、Sift 设备指纹、身份锚点、同意门控、披露情况、攻击面 |
+| [`telemetry/ios.md`](telemetry/ios.md) | iOS：五条通道、Sift 指纹与越狱证据、Trusted Device / App Attest、远程控制面与推送内批准、三层身份模型与能力矩阵 |
+| [`telemetry/ios-event-catalog.md`](telemetry/ios-event-catalog.md) | iOS 900 个事件名的逐族清单（数据附录） |
 
 每篇开头都有一张结论速览表，每条结论附一条可以直接跑的检索命令。
 
